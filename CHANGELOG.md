@@ -4,6 +4,29 @@ All notable changes to Flac Cast are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-10-08
+
+### Added
+
+- Added A–Z/Z–A ordering, persistent large/medium/small grid sizing, and an information-rich list layout for Albums and Artists.
+- Added album and artist context menus for playback, album file location and metadata, and safe Google searches for albums and each participating artist.
+- Added prominent Play Album and Play Artist actions in collection cards and detail views.
+- Added a packaged-Windows uninstall action under About, backed by Squirrel's registered Windows uninstaller and a native confirmation dialog.
+
+### Changed
+
+- Reduced idle renderer memory pressure by generating bounded local artwork thumbnails and releasing off-screen artwork resources after a grace period.
+- Documented the Windows uninstall paths while keeping music files outside the uninstall operation.
+
+### Fixed
+
+- Restored the active track identity before retrying Cast playback after a session recovery, preventing compact status frames from losing end-of-track context.
+- Treated a local decoder error within the verified final playback window as a completed track so valid files with malformed trailing data still advance.
+
+### Tests
+
+- Added regression coverage for artwork sizing, collection sorting and summaries, Cast recovery identity, and local near-end decoder failures.
+
 ## [1.1.0] - 2026-09-24
 
 ### Fixed

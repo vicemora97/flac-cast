@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
+import { nativeImage } from "electron";
 import { parseFile } from "music-metadata";
 import type { Track } from "../shared/contracts.js";
 import type { MediaServer } from "./media-server.js";
@@ -34,10 +35,14 @@ type ArtworkData = { data: Uint8Array; format: string };
 type ArtworkEndpoint = { localUrl: string; castUrl?: string };
 type LibraryRefresh = { tracks: Track[]; changed: boolean };
 
+const ARTWORK_THUMBNAIL_MAX_EDGE = 512;
+const ARTWORK_THUMBNAIL_FORMAT = "image/jpeg";
+
 export class LibraryManager {
   private readonly cachePath: string;
   private readonly temporaryCachePath: string;
   private readonly artworkFolder: string;
+  private readonly artworkThumbnailFolder: string;
   private cacheWriteQueue: Promise<void> = Promise.resolve();
   private operationQueue: Promise<void> = Promise.resolve();
   private readonly refreshes = new Map<string, Promise<LibraryRefresh>>();
@@ -46,6 +51,7 @@ export class LibraryManager {
     this.cachePath = join(userDataFolder, "library-cache.json");
     this.temporaryCachePath = join(userDataFolder, "library-cache.tmp.json");
     this.artworkFolder = join(userDataFolder, "artwork-cache");
+    this.artworkThumbnailFolder = join(userDataFolder, "artwork-thumbnails-v1");
   }
 
   async getCachedFolders(): Promise<string[]> {
@@ -162,7 +168,7 @@ export class LibraryManager {
     return Promise.all(records.map(async (record) => {
       const media = this.mediaServer.register(record.filePath);
       const artwork = record.artwork
-        ? await getOrCreateArtworkEndpoint(record.artwork, this.artworkFolder, this.mediaServer, artworkEndpoints)
+        ? await getOrCreateArtworkEndpoint(record.artwork, this.artworkFolder, this.artworkThumbnailFolder, this.mediaServer, artworkEndpoints)
         : undefined;
       return {
         id: record.id, title: record.title, artist: record.artist, album: record.album, albumArtist: record.albumArtist,
@@ -213,16 +219,70 @@ export class LibraryUnavailableError extends Error {
   }
 }
 
-async function getOrCreateArtworkEndpoint(artwork: CachedArtwork, folder: string, server: MediaServer, endpoints: Map<string, Promise<ArtworkEndpoint | undefined>>): Promise<ArtworkEndpoint | undefined> {
+async function getOrCreateArtworkEndpoint(
+  artwork: CachedArtwork,
+  folder: string,
+  thumbnailFolder: string,
+  server: MediaServer,
+  endpoints: Map<string, Promise<ArtworkEndpoint | undefined>>
+): Promise<ArtworkEndpoint | undefined> {
   let endpoint = endpoints.get(artwork.fileName);
   if (!endpoint) {
     const artworkPath = join(folder, artwork.fileName);
     endpoint = stat(artworkPath)
-      .then(() => server.registerArtworkFile(artworkPath, artwork.format))
+      .then(async () => {
+        const castArtwork = server.registerArtworkFile(artworkPath, artwork.format);
+        const thumbnail = await getOrCreateArtworkThumbnail(artworkPath, artwork.fileName, artwork.format, thumbnailFolder);
+        const localArtwork = server.registerArtworkFile(thumbnail.filePath, thumbnail.format);
+        return { localUrl: localArtwork.localUrl, castUrl: castArtwork.castUrl };
+      })
       .catch(() => undefined);
     endpoints.set(artwork.fileName, endpoint);
   }
   return endpoint;
+}
+
+async function getOrCreateArtworkThumbnail(
+  artworkPath: string,
+  fileName: string,
+  originalFormat: string,
+  thumbnailFolder: string
+): Promise<{ filePath: string; format: string }> {
+  const thumbnailPath = join(thumbnailFolder, `${fileName}.jpg`);
+  try {
+    if ((await stat(thumbnailPath)).size > 0) return { filePath: thumbnailPath, format: ARTWORK_THUMBNAIL_FORMAT };
+  } catch { /* Created below when needed. */ }
+
+  try {
+    const image = nativeImage.createFromBuffer(await readFile(artworkPath));
+    if (image.isEmpty()) return { filePath: artworkPath, format: originalFormat };
+    const size = image.getSize();
+    const dimensions = fitArtworkThumbnail(size.width, size.height);
+    if (!dimensions) return { filePath: artworkPath, format: originalFormat };
+    const thumbnail = image.resize({ ...dimensions, quality: "good" }).toJPEG(84);
+    if (thumbnail.length === 0) return { filePath: artworkPath, format: originalFormat };
+    await mkdir(thumbnailFolder, { recursive: true });
+    try { await writeFile(thumbnailPath, thumbnail, { flag: "wx" }); }
+    catch (error) { if (!isAlreadyExists(error)) throw error; }
+    return { filePath: thumbnailPath, format: ARTWORK_THUMBNAIL_FORMAT };
+  } catch {
+    // A malformed or unsupported cover must not prevent the track from loading.
+    return { filePath: artworkPath, format: originalFormat };
+  }
+}
+
+export function fitArtworkThumbnail(
+  width: number,
+  height: number,
+  maxEdge = ARTWORK_THUMBNAIL_MAX_EDGE
+): { width: number; height: number } | undefined {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return undefined;
+  if (width <= maxEdge && height <= maxEdge) return undefined;
+  const scale = maxEdge / Math.max(width, height);
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale))
+  };
 }
 
 async function findExternalArtwork(folder: string, cache: Map<string, Promise<ArtworkData | undefined>>): Promise<ArtworkData | undefined> {

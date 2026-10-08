@@ -227,20 +227,7 @@ export class CastController {
 
     const metadata = createMetadata(track);
 
-    this.state = {
-      ...this.state,
-      playerState: "BUFFERING",
-      idleReason: undefined,
-      error: undefined,
-      deliveryMode: isFlac(track) ? "flac-cached" : "original",
-      deliveryBits: track.bitsPerSample,
-      deliverySampleRate: track.sampleRate,
-      deliveryPhase: "preparing",
-      currentTime: startTime,
-      duration: track.durationSeconds,
-      currentTrackId: track.id,
-      queueActive: false
-    };
+    this.primeTrackState(track, startTime, isFlac(track) ? "flac-cached" : "original");
 
     let directUrl = track.castUrl;
     let directTypes = directContentTypes(track);
@@ -265,6 +252,10 @@ export class CastController {
     // when the exact same file is valid after reconnecting. Recover once and
     // retry the original URL (with a cache-busting query) before transcoding.
     if (allowSessionRecovery && await this.recoverCurrentDevice(`direct playback failed for ${track.id}`, recoveryDeviceId)) {
+      // Reconnecting replaces the receiver state. Restore the track identity
+      // before the retry so compact MEDIA_STATUS frames (including a later
+      // anonymous FINISHED) still belong to the active track.
+      this.primeTrackState(track, startTime, directMode);
       const retryUrl = appendRetryToken(directUrl);
       if (await this.tryDirectCandidates(track, retryUrl, directTypes, metadata, directMode, startTime, "recovered")) {
         this.rememberDelivery(track, "original");
@@ -346,20 +337,7 @@ export class CastController {
     let contentId = current.castUrl;
     let contentType = directContentTypes(current)[0] ?? "application/octet-stream";
     let deliveryMode: NonNullable<CastState["deliveryMode"]> = "original";
-    this.state = {
-      ...this.state,
-      playerState: "BUFFERING",
-      idleReason: undefined,
-      error: undefined,
-      deliveryMode: isFlac(current) ? "flac-cached" : "original",
-      deliveryBits: current.bitsPerSample,
-      deliverySampleRate: current.sampleRate,
-      deliveryPhase: "preparing",
-      currentTime: startTime,
-      duration: current.durationSeconds,
-      currentTrackId: current.id,
-      queueActive: false
-    };
+    this.primeTrackState(current, startTime, isFlac(current) ? "flac-cached" : "original");
 
     if (isFlac(current)) {
       try {
@@ -382,6 +360,7 @@ export class CastController {
     // single-item playback. The retry token prevents a stale media response
     // from being reused while leaving every later queue item unchanged.
     if (await this.recoverCurrentDevice(`queue playback failed for ${current.id}`, recoveryDeviceId)) {
+      this.primeTrackState(current, startTime, deliveryMode);
       const retryContentId = appendRetryToken(contentId);
       if (await this.tryQueueLoad(tracks, currentIndex, retryContentId, contentType, deliveryMode, request, startTime)) {
         this.rememberDelivery(current, "original");
@@ -397,6 +376,27 @@ export class CastController {
     const restored = await this.castTrack(current, startTime, false);
     this.state = { ...restored, queueActive: false };
     return this.getState();
+  }
+
+  private primeTrackState(
+    track: CastTrack,
+    startTime: number,
+    deliveryMode: NonNullable<CastState["deliveryMode"]>
+  ): void {
+    this.state = {
+      ...this.state,
+      playerState: "BUFFERING",
+      idleReason: undefined,
+      error: undefined,
+      deliveryMode,
+      deliveryBits: track.bitsPerSample,
+      deliverySampleRate: track.sampleRate,
+      deliveryPhase: "preparing",
+      currentTime: startTime,
+      duration: track.durationSeconds,
+      currentTrackId: track.id,
+      queueActive: false
+    };
   }
 
   updateQueue(request: CastQueueRequest): Promise<CastState> {

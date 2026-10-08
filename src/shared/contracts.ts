@@ -138,8 +138,11 @@ export type HiresApi = {
   cancelAudioAnalysis(): Promise<void>;
   onPlayerVisualVisibility(listener: (visible: boolean) => void): () => void;
   getAppVersion(): Promise<string>;
+  canUninstallApp(): Promise<boolean>;
+  uninstallApp(): Promise<boolean>;
   openRepository(): Promise<boolean>;
   openProjectPage(page: "license" | "privacy" | "code-signing"): Promise<boolean>;
+  searchGoogle(query: string): Promise<boolean>;
   openLyricsContribution(): Promise<boolean>;
   setLanguage(language: "en" | "es"): Promise<"en" | "es">;
   setUiScale(scale: number): Promise<number>;

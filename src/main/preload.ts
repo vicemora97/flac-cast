@@ -10,8 +10,11 @@ const api: HiresApi = {
     return () => ipcRenderer.removeListener("player:visual-visibility", handler);
   },
   getAppVersion: () => ipcRenderer.invoke("app:version"),
+  canUninstallApp: () => ipcRenderer.invoke("app:can-uninstall"),
+  uninstallApp: () => ipcRenderer.invoke("app:uninstall"),
   openRepository: () => ipcRenderer.invoke("app:open-repository"),
   openProjectPage: (page) => ipcRenderer.invoke("app:open-project-page", page),
+  searchGoogle: (query) => ipcRenderer.invoke("app:search-google", query),
   openLyricsContribution: () => ipcRenderer.invoke("lyrics:open-contribution"),
   setLanguage: (language) => ipcRenderer.invoke("app:set-language", language),
   setUiScale: (scale) => ipcRenderer.invoke("ui:set-scale", scale),

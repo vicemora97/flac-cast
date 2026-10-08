@@ -1,9 +1,10 @@
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, shell, Tray } from "electron";
 import squirrelStartup = require("electron-squirrel-startup");
 import { existsSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { stat, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { LibraryManager, LibraryUnavailableError } from "./library.js";
 import { LibraryWatcher } from "./library-watcher.js";
 import { MediaServer } from "./media-server.js";
@@ -251,6 +252,35 @@ async function createWindow(): Promise<void> {
       const spanishSwitch = document.documentElement.lang === 'es' && document.querySelector('#tracks-tab')?.textContent === 'Pistas';
       languageSelect.value = 'en';
       languageSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      const collectionOrder = document.querySelector('#collection-order');
+      const collectionView = document.querySelector('#collection-view');
+      const collectionSize = document.querySelector('#collection-size');
+      const initialCollectionOrder = collectionOrder.value;
+      const initialCollectionView = collectionView.value;
+      const initialCollectionSize = collectionSize.value;
+      document.querySelector('#albums-tab')?.click();
+      const collectionControlsVisible = !document.querySelector('#collection-view-controls')?.hidden;
+      const albumGridCards = document.querySelectorAll('.album-grid .album-card').length;
+      document.querySelector('.album-grid .album-card')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }));
+      const albumContextMenu = !document.querySelector('#context-menu')?.hidden
+        && document.querySelector('#context-menu')?.textContent?.includes('Album metadata');
+      [...document.querySelectorAll('#context-menu .context-menu-item')]
+        .find((item) => item.textContent?.includes('Album metadata'))?.click();
+      const albumMetadataOpens = document.querySelector('#metadata-dialog')?.open === true;
+      document.querySelector('#metadata-dialog')?.close();
+      collectionView.value = 'list';
+      collectionView.dispatchEvent(new Event('change', { bubbles: true }));
+      const albumListRows = document.querySelectorAll('.collection-list .collection-list-row').length;
+      const collectionSizeDisabledInList = collectionSize.disabled;
+      document.querySelector('#artists-tab')?.click();
+      const artistListRows = document.querySelectorAll('.collection-list .collection-list-row').length;
+      collectionOrder.value = initialCollectionOrder;
+      collectionOrder.dispatchEvent(new Event('change', { bubbles: true }));
+      collectionView.value = initialCollectionView;
+      collectionView.dispatchEvent(new Event('change', { bubbles: true }));
+      collectionSize.value = initialCollectionSize;
+      collectionSize.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#tracks-tab')?.click();
       const search = document.querySelector('#library-search');
       search.value = 'Mirror';
       search.dispatchEvent(new Event('input', { bubbles: true }));
@@ -261,6 +291,8 @@ async function createWindow(): Promise<void> {
         castQueue: typeof window.hires?.castQueue,
         updateCastQueueModes: typeof window.hires?.updateCastQueueModes,
         prepareLocalTrack: typeof window.hires?.prepareLocalTrack,
+        canUninstallApp: typeof window.hires?.canUninstallApp,
+        uninstallApp: typeof window.hires?.uninstallApp,
         button: Boolean(document.querySelector('#choose-folder')),
         buttonDisabled: document.querySelector('#choose-folder')?.disabled,
         languageSelector: Boolean(document.querySelector('#language')),
@@ -287,6 +319,18 @@ async function createWindow(): Promise<void> {
         manualLibraryRefreshButton: Boolean(document.querySelector('#refresh-library')),
         albumSort: Boolean(document.querySelector('#track-sort option[value="album"]')),
         orderSelector: Boolean(document.querySelector('#track-order')),
+        collectionOrderSelector: Boolean(document.querySelector('#collection-order')),
+        collectionViewSelector: Boolean(document.querySelector('#collection-view')),
+        collectionSizeSelector: Boolean(document.querySelector('#collection-size')),
+        metadataDialog: Boolean(document.querySelector('#metadata-dialog')),
+        googleSearchApi: typeof window.hires?.searchGoogle,
+        collectionControlsVisible,
+        albumGridCards,
+        albumContextMenu,
+        albumMetadataOpens,
+        albumListRows,
+        collectionSizeDisabledInList,
+        artistListRows,
         titleMarqueeContainer: Boolean(document.querySelector('#now-title-wrap #now-title')),
         customTransport: Boolean(document.querySelector('#local-player .timeline')),
         transportAligned: Math.max(...centers) - Math.min(...centers) < 1,
@@ -338,10 +382,43 @@ ipcMain.handle("library:remove", async (_event, folder: string): Promise<Library
 
 ipcMain.handle("app:version", (): string => app.getVersion());
 
+ipcMain.handle("app:can-uninstall", (): boolean => Boolean(resolveSquirrelUpdateExe()));
+
+ipcMain.handle("app:uninstall", async (event): Promise<boolean> => {
+  const updateExe = resolveSquirrelUpdateExe();
+  if (!updateExe) return false;
+  const parentWindow = BrowserWindow.fromWebContents(event.sender);
+  const options: Electron.MessageBoxOptions = {
+    type: "warning",
+    title: nativeText("uninstallFlacCast"),
+    message: nativeText("confirmUninstall"),
+    detail: nativeText("uninstallDetail"),
+    buttons: [nativeText("cancel"), nativeText("uninstall")],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true
+  };
+  const result = parentWindow
+    ? await dialog.showMessageBox(parentWindow, options)
+    : await dialog.showMessageBox(options);
+  if (result.response !== 1) return false;
+
+  isQuitting = true;
+  spawn(updateExe, ["--uninstall", "-s"], { detached: true, stdio: "ignore" }).unref();
+  setTimeout(() => app.quit(), 150);
+  return true;
+});
+
 ipcMain.handle("app:open-repository", async (): Promise<boolean> => {
   await shell.openExternal("https://github.com/vicemora97/flac-cast");
   return true;
 });
+
+function resolveSquirrelUpdateExe(): string | undefined {
+  if (process.platform !== "win32" || !app.isPackaged) return undefined;
+  const updateExe = resolve(dirname(process.execPath), "..", "Update.exe");
+  return existsSync(updateExe) ? updateExe : undefined;
+}
 
 ipcMain.handle("app:open-project-page", async (_event, page: "license" | "privacy" | "code-signing"): Promise<boolean> => {
   const projectPages = {
@@ -352,6 +429,16 @@ ipcMain.handle("app:open-project-page", async (_event, page: "license" | "privac
   const url = projectPages[page];
   if (!url) throw new Error("Unknown project page");
   await shell.openExternal(url);
+  return true;
+});
+
+ipcMain.handle("app:search-google", async (_event, query: string): Promise<boolean> => {
+  if (typeof query !== "string") throw new Error("Invalid search query");
+  const normalized = query.trim().replace(/\s+/g, " ");
+  if (!normalized || normalized.length > 240) throw new Error("Invalid search query");
+  const url = new URL("https://www.google.com/search");
+  url.searchParams.set("q", normalized);
+  await shell.openExternal(url.toString());
   return true;
 });
 
@@ -865,7 +952,8 @@ function updateTrayMenu(window: BrowserWindow): void {
 
 type NativeTextKey = "selectMusicFolder" | "deleteMusicFile" | "moveTrackToTrash" | "thisTrack" | "deleteOriginalDetail"
   | "cancel" | "moveToTrash" | "trashUnavailable" | "locationNoTrash" | "nasPermanentDetail" | "deletePermanently"
-  | "selectPlaylistArtwork" | "images" | "previousTrack" | "nextTrack" | "pause" | "play" | "openFlacCast" | "quit";
+  | "selectPlaylistArtwork" | "images" | "previousTrack" | "nextTrack" | "pause" | "play" | "openFlacCast" | "quit"
+  | "uninstallFlacCast" | "confirmUninstall" | "uninstallDetail" | "uninstall";
 
 function nativeText(key: NativeTextKey, variables: Record<string, string> = {}): string {
   const english: Record<NativeTextKey, string> = {
@@ -875,7 +963,9 @@ function nativeText(key: NativeTextKey, variables: Record<string, string> = {}):
     locationNoTrash: "This location cannot move the file to the Recycle Bin.",
     nasPermanentDetail: "This commonly occurs with network or NAS folders. If you continue, the file will be deleted permanently.",
     deletePermanently: "Delete permanently", selectPlaylistArtwork: "Select playlist artwork", images: "Images",
-    previousTrack: "Previous track", nextTrack: "Next track", pause: "Pause", play: "Play", openFlacCast: "Open Flac Cast", quit: "Quit"
+    previousTrack: "Previous track", nextTrack: "Next track", pause: "Pause", play: "Play", openFlacCast: "Open Flac Cast", quit: "Quit",
+    uninstallFlacCast: "Uninstall Flac Cast", confirmUninstall: "Uninstall Flac Cast from this PC?",
+    uninstallDetail: "Playback will stop and Windows will remove the application. Your music files will not be modified.", uninstall: "Uninstall"
   };
   const spanish: Record<NativeTextKey, string> = {
     selectMusicFolder: "Selecciona tu carpeta de música", deleteMusicFile: "Eliminar archivo de música", moveTrackToTrash: "¿Mover “{title}” a la Papelera?",
@@ -884,7 +974,9 @@ function nativeText(key: NativeTextKey, variables: Record<string, string> = {}):
     locationNoTrash: "Esta ubicación no permite mover el archivo a la Papelera.",
     nasPermanentDetail: "Esto suele ocurrir con carpetas de red o NAS. Si continúas, el archivo se eliminará permanentemente.",
     deletePermanently: "Eliminar permanentemente", selectPlaylistArtwork: "Selecciona una portada para la playlist", images: "Imágenes",
-    previousTrack: "Canción anterior", nextTrack: "Canción siguiente", pause: "Pausar", play: "Reproducir", openFlacCast: "Abrir Flac Cast", quit: "Salir"
+    previousTrack: "Canción anterior", nextTrack: "Canción siguiente", pause: "Pausar", play: "Reproducir", openFlacCast: "Abrir Flac Cast", quit: "Salir",
+    uninstallFlacCast: "Desinstalar Flac Cast", confirmUninstall: "¿Desinstalar Flac Cast de este PC?",
+    uninstallDetail: "La reproducción se detendrá y Windows eliminará la aplicación. Tus archivos de música no serán modificados.", uninstall: "Desinstalar"
   };
   return Object.entries(variables).reduce(
     (text, [name, value]) => text.replaceAll(`{${name}}`, value),

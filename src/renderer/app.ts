@@ -1,7 +1,9 @@
 import type { CastDevice, CastState, CastTrack, LibraryResult, Playlist, SyncedLyrics, Track } from "../shared/contracts.js";
 import { buildAlbumGroups, type Album } from "./album-grouping.js";
 import { castPlaybackReachedEnd, castQueueCurrentIndex, distinctCastHistory, reconcileCastScheduledFuture, remoteTrackIdForAdoption } from "./cast-playback-state.js";
+import { normalizeCollectionGridSize, normalizeCollectionSortDirection, normalizeCollectionViewMode, sortCollectionItems, summarizeCollectionTracks, type CollectionGridSize, type CollectionSortDirection, type CollectionViewMode } from "./collection-view.js";
 import { getLanguage, normalizeLanguage, setLanguage, t, type AppLanguage } from "./i18n.js";
+import { localMediaErrorReachedEffectiveEnd } from "./local-playback-state.js";
 import type { SearchTrackRecord, SearchWorkerRequest, SearchWorkerResponse } from "./search-types.js";
 import { PlayerColors } from "./player-colors.js";
 
@@ -12,7 +14,7 @@ type Artist = {
   albums: Album[];
 };
 
-type IconName = "play" | "pause" | "cast" | "music" | "folder" | "trash" | "playlist" | "plus" | "queue" | "more" | "edit" | "x" | "back" | "forward" | "album" | "artist";
+type IconName = "play" | "pause" | "cast" | "music" | "folder" | "trash" | "playlist" | "plus" | "queue" | "more" | "edit" | "x" | "back" | "forward" | "album" | "artist" | "info" | "search";
 type RepeatMode = "off" | "context" | "track";
 type LibraryView = "tracks" | "albums" | "artists" | "playlists" | "about";
 type TrackSort = "artist" | "title" | "album" | "quality" | "added";
@@ -56,6 +58,11 @@ const trackSortControl = document.querySelector<HTMLElement>("#track-sort-contro
 const trackSortSelect = document.querySelector<HTMLSelectElement>("#track-sort")!;
 const trackOrderControl = document.querySelector<HTMLElement>("#track-order-control")!;
 const trackOrderSelect = document.querySelector<HTMLSelectElement>("#track-order")!;
+const collectionViewControls = document.querySelector<HTMLElement>("#collection-view-controls")!;
+const collectionOrderSelect = document.querySelector<HTMLSelectElement>("#collection-order")!;
+const collectionViewSelect = document.querySelector<HTMLSelectElement>("#collection-view")!;
+const collectionSizeControl = document.querySelector<HTMLElement>("#collection-size-control")!;
+const collectionSizeSelect = document.querySelector<HTMLSelectElement>("#collection-size")!;
 const libraryActivity = document.querySelector<HTMLElement>("#library-activity")!;
 const refreshLibraryButton = document.querySelector<HTMLButtonElement>("#refresh-library")!;
 const trackList = document.querySelector<HTMLElement>("#tracks")!;
@@ -114,6 +121,11 @@ const lyricsArtist = document.querySelector<HTMLElement>("#lyrics-artist")!;
 const lyricsLines = document.querySelector<HTMLElement>("#lyrics-lines")!;
 const playbackQuality = document.querySelector<HTMLElement>("#playback-quality")!;
 const contextMenu = document.querySelector<HTMLElement>("#context-menu")!;
+const metadataDialog = document.querySelector<HTMLDialogElement>("#metadata-dialog")!;
+const metadataTitle = document.querySelector<HTMLElement>("#metadata-title")!;
+const metadataSubtitle = document.querySelector<HTMLElement>("#metadata-subtitle")!;
+const metadataBody = document.querySelector<HTMLElement>("#metadata-body")!;
+const metadataClose = document.querySelector<HTMLButtonElement>("#metadata-close")!;
 const playlistEditDialog = document.querySelector<HTMLDialogElement>("#playlist-edit-dialog")!;
 const playlistEditForm = document.querySelector<HTMLFormElement>("#playlist-edit-form")!;
 const playlistEditName = document.querySelector<HTMLInputElement>("#playlist-edit-name")!;
@@ -139,6 +151,7 @@ let playbackHistory: PlaybackHistoryEntry[] = [];
 let shuffleEnabled = false;
 let repeatMode: RepeatMode = "off";
 let autoAdvancedTrackId: string | undefined;
+let localTerminalAdvanceTrackId: string | undefined;
 let trackChangeInProgress = false;
 let appliedUiScale = 0;
 let libraryOperation = 0;
@@ -274,6 +287,9 @@ let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 let searchTrackSignatures = new Map<string, string>();
 let trackSort = normalizeTrackSort(localStorage.getItem("flac-cast-track-sort"));
 let trackSortDirection = normalizeSortDirection(localStorage.getItem("flac-cast-track-sort-direction"), trackSort);
+let collectionSortDirection: CollectionSortDirection = normalizeCollectionSortDirection(localStorage.getItem("flac-cast-collection-sort-direction"));
+let collectionViewMode: CollectionViewMode = normalizeCollectionViewMode(localStorage.getItem("flac-cast-collection-view"));
+let collectionGridSize: CollectionGridSize = normalizeCollectionGridSize(localStorage.getItem("flac-cast-collection-grid-size"));
 let sessionRestored = false;
 let nowPlayingMarqueeFrame: number | undefined;
 let appVersion = "";
@@ -284,6 +300,38 @@ let toolbarScrollFrame: number | undefined;
 let toolbarRevealLockUntil = 0;
 const viewScrollPositions: Partial<Record<LibraryView, number>> = {};
 const artworkAccentCache = new Map<string, Promise<string>>();
+const artworkReleaseTimers = new WeakMap<HTMLImageElement, number>();
+const artworkVisibility = new WeakMap<HTMLImageElement, boolean>();
+const artworkObserver = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    const image = entry.target as HTMLImageElement;
+    artworkVisibility.set(image, entry.isIntersecting);
+    const releaseTimer = artworkReleaseTimers.get(image);
+    if (releaseTimer !== undefined) {
+      clearTimeout(releaseTimer);
+      artworkReleaseTimers.delete(image);
+    }
+    if (entry.isIntersecting) {
+      const url = image.dataset.artworkUrl;
+      if (url && image.getAttribute("src") !== url) image.src = url;
+      continue;
+    }
+    artworkReleaseTimers.set(image, window.setTimeout(() => {
+      artworkReleaseTimers.delete(image);
+      if (image.isConnected && artworkVisibility.get(image) === false) image.removeAttribute("src");
+    }, 5_000));
+  }
+}, { rootMargin: "640px 0px" });
+const removedArtworkObserver = new MutationObserver((records) => {
+  for (const record of records) {
+    record.removedNodes.forEach((node) => {
+      if (!(node instanceof HTMLElement)) return;
+      if (node instanceof HTMLImageElement && node.dataset.artworkUrl) releaseManagedArtwork(node);
+      node.querySelectorAll<HTMLImageElement>("img[data-artwork-url]").forEach(releaseManagedArtwork);
+    });
+  }
+});
+removedArtworkObserver.observe(document.body, { childList: true, subtree: true });
 const playerColors = new PlayerColors(() => ({
   url: selectedTrack?.localUrl, artwork: selectedTrack?.artworkUrl,
   playing: currentCastState.connected ? currentCastState.playerState === "PLAYING" : !player.paused,
@@ -305,6 +353,7 @@ void window.hires.getAppVersion().then((version) => {
 trackSortSelect.value = trackSort;
 trackOrderSelect.value = trackSortDirection;
 renderSortDirectionOptions();
+syncCollectionViewControls();
 trackSortSelect.addEventListener("change", () => {
   const nextSort = normalizeTrackSort(trackSortSelect.value);
   if (nextSort === "added" && trackSort !== "added") {
@@ -323,6 +372,28 @@ trackOrderSelect.addEventListener("change", () => {
   renderSortDirectionOptions();
   if (searchQuery) showSearchResults();
   else renderCurrentView();
+});
+collectionOrderSelect.addEventListener("change", () => {
+  collectionSortDirection = normalizeCollectionSortDirection(collectionOrderSelect.value);
+  localStorage.setItem("flac-cast-collection-sort-direction", collectionSortDirection);
+  syncCollectionViewControls();
+  if (!searchQuery) renderCurrentView();
+});
+collectionViewSelect.addEventListener("change", () => {
+  collectionViewMode = normalizeCollectionViewMode(collectionViewSelect.value);
+  localStorage.setItem("flac-cast-collection-view", collectionViewMode);
+  syncCollectionViewControls();
+  if (!searchQuery) renderCurrentView();
+});
+collectionSizeSelect.addEventListener("change", () => {
+  collectionGridSize = normalizeCollectionGridSize(collectionSizeSelect.value);
+  localStorage.setItem("flac-cast-collection-grid-size", collectionGridSize);
+  syncCollectionViewControls();
+  if (!searchQuery) renderCurrentView();
+});
+metadataClose.addEventListener("click", () => metadataDialog.close());
+metadataDialog.addEventListener("click", (event) => {
+  if (event.target === metadataDialog) metadataDialog.close();
 });
 languageSelect.addEventListener("change", () => changeLanguage(normalizeLanguage(languageSelect.value)));
 displayModeSelect.addEventListener("change", () => applyDisplayMode(normalizeDisplayMode(displayModeSelect.value)));
@@ -350,7 +421,8 @@ previousTrackButton.addEventListener("click", () => void playPrevious());
 nextTrackButton.addEventListener("click", () => void playNext());
 shuffleButton.addEventListener("click", toggleShuffle);
 repeatButton.addEventListener("click", toggleRepeat);
-player.addEventListener("ended", () => void playNext(true, "local-ended"));
+player.addEventListener("ended", () => advanceAfterLocalTerminal("local-ended"));
+player.addEventListener("error", handleLocalMediaError);
 player.addEventListener("play", updateTaskbarControls);
 player.addEventListener("pause", updateTaskbarControls);
 player.addEventListener("play", renderTrackPlaybackState);
@@ -1208,9 +1280,32 @@ function showAbout(): void {
   );
   legal.append(legalLinks);
 
+  const installation = document.createElement("section");
+  installation.className = "about-card about-installation";
+  installation.hidden = true;
+  installation.append(
+    createTextElement("h3", "", t("installation")),
+    createTextElement("p", "about-copy", t("uninstallDescription"))
+  );
+  const uninstall = createTextElement("button", "about-link about-uninstall", t("uninstallApp")) as HTMLButtonElement;
+  uninstall.addEventListener("click", async () => {
+    uninstall.disabled = true;
+    try {
+      const started = await window.hires.uninstallApp();
+      if (!started) uninstall.disabled = false;
+    } catch (error) {
+      console.warn("Could not start the Flac Cast uninstaller", error);
+      uninstall.disabled = false;
+    }
+  });
+  installation.append(uninstall);
+  void window.hires.canUninstallApp().then((available) => {
+    installation.hidden = !available;
+  }).catch((error) => console.warn("Could not detect the Flac Cast uninstaller", error));
+
   const grid = document.createElement("div");
   grid.className = "about-grid";
-  grid.append(credits, project, legal);
+  grid.append(credits, project, legal, installation);
   trackList.append(hero, grid);
 }
 
@@ -1353,26 +1448,87 @@ function showTracks(): void {
 
 function showAlbums(): void {
   setActiveTab("albums");
-  trackList.className = "album-grid";
+  trackList.className = collectionViewMode === "list"
+    ? "collection-list"
+    : `album-grid grid-size-${collectionGridSize}`;
   trackList.replaceChildren();
 
-  const albums = groupAlbums(libraryTracks);
+  const albums = sortCollectionItems(groupAlbums(libraryTracks), (album) => album.title, collectionSortDirection, getLanguage());
   if (albums.length === 0) {
     trackList.replaceChildren(createTextElement("div", "empty", t("selectFolderForAlbums")));
     return;
   }
 
   albums.forEach((album) => {
-    const button = document.createElement("button");
-    button.className = "album-card";
-    button.append(
-      createArtwork(album.artworkUrl, "artwork-album"),
-      createTextElement("strong", "album-title", album.title),
-      createTextElement("span", "album-artist", album.artist)
-    );
-    button.addEventListener("click", () => navigateLibrary({ kind: "album", key: album.key }));
-    trackList.append(button);
+    trackList.append(createAlbumCollectionItem(album));
   });
+}
+
+function createAlbumCollectionItem(album: Album): HTMLElement {
+  if (collectionViewMode === "list") {
+    const card = document.createElement("article");
+    card.className = "collection-list-row";
+    const open = document.createElement("button");
+    open.className = "collection-list-open";
+    const copy = document.createElement("span");
+    copy.className = "collection-list-copy";
+    copy.append(
+      createTextElement("strong", "", album.title),
+      createTextElement("span", "", album.artist)
+    );
+    const summary = summarizeCollectionTracks(album.tracks);
+    const information = document.createElement("span");
+    information.className = "collection-list-information";
+    information.append(
+      createTextElement("strong", "", `${formatTrackCount(album.tracks.length)} · ${formatLongDuration(summary.durationSeconds)}`),
+      createTextElement("span", "", formatCollectionQuality(summary))
+    );
+    open.append(createArtwork(album.artworkUrl, "artwork-collection-list"), copy, information);
+    open.addEventListener("click", () => navigateLibrary({ kind: "album", key: album.key }));
+    const play = createCollectionActionButton("play", `${t("playAlbum")}: ${album.title}`);
+    play.addEventListener("click", () => playAlbum(album));
+    const more = createMoreButton(t("albumOptions", { title: album.title }));
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openAlbumContextMenu(album, more);
+    });
+    card.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      openAlbumContextMenu(album, { x: event.clientX, y: event.clientY });
+    });
+    card.append(open, play, more);
+    return card;
+  }
+
+  const card = document.createElement("article");
+  card.className = "album-card";
+  const cover = document.createElement("div");
+  cover.className = "album-card-cover";
+  const openCover = document.createElement("button");
+  openCover.className = "album-card-open album-card-cover-open";
+  openCover.title = album.title;
+  openCover.append(createArtwork(album.artworkUrl, "artwork-album"));
+  openCover.addEventListener("click", () => navigateLibrary({ kind: "album", key: album.key }));
+  const play = document.createElement("button");
+  play.className = "album-card-play";
+  play.title = t("playAlbum");
+  play.setAttribute("aria-label", `${t("playAlbum")}: ${album.title}`);
+  play.append(createIcon("play"));
+  play.addEventListener("click", () => playAlbum(album));
+  cover.append(openCover, play);
+  const openCopy = document.createElement("button");
+  openCopy.className = "album-card-open album-card-copy";
+  openCopy.append(
+    createTextElement("strong", "album-title", album.title),
+    createTextElement("span", "album-artist", album.artist)
+  );
+  openCopy.addEventListener("click", () => navigateLibrary({ kind: "album", key: album.key }));
+  card.append(cover, openCopy);
+  card.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openAlbumContextMenu(album, { x: event.clientX, y: event.clientY });
+  });
+  return card;
 }
 
 function showAlbumDetail(album: Album): void {
@@ -1387,12 +1543,24 @@ function showAlbumDetail(album: Album): void {
   hero.className = "album-hero";
   const details = document.createElement("div");
   details.className = "album-hero-copy";
+  const actions = document.createElement("div");
+  actions.className = "album-detail-actions";
+  const play = document.createElement("button");
+  play.className = "primary-button album-play-action";
+  play.append(createIcon("play"), document.createTextNode(t("playAlbum")));
+  play.addEventListener("click", () => playAlbum(album));
+  actions.append(play);
   details.append(
     createTextElement("span", "eyebrow", t("album")),
     createTextElement("h2", "", album.title),
-    createTextElement("p", "album-artist", `${album.artist} · ${formatTrackCount(album.tracks.length)}`)
+    createTextElement("p", "album-artist", `${album.artist} · ${formatTrackCount(album.tracks.length)}`),
+    actions
   );
   hero.append(createArtwork(album.artworkUrl, "artwork-hero"), details);
+  hero.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openAlbumContextMenu(album, { x: event.clientX, y: event.clientY });
+  });
 
   const songs = document.createElement("div");
   songs.className = "album-songs";
@@ -1407,28 +1575,95 @@ function showAlbumDetail(album: Album): void {
   trackList.append(backButton, hero, songs);
 }
 
+function playAlbum(album: Album): void {
+  const firstTrack = album.tracks[0];
+  if (!firstTrack) return;
+  void playTrack(firstTrack, album.tracks);
+}
+
 function showArtists(): void {
   setActiveTab("artists");
-  trackList.className = "artist-grid";
+  trackList.className = collectionViewMode === "list"
+    ? "collection-list"
+    : `artist-grid grid-size-${collectionGridSize}`;
   trackList.replaceChildren();
 
-  const artists = groupArtists(libraryTracks);
+  const artists = sortCollectionItems(groupArtists(libraryTracks), (artist) => artist.name, collectionSortDirection, getLanguage());
   if (artists.length === 0) {
     trackList.replaceChildren(createTextElement("div", "empty", t("selectFolderForArtists")));
     return;
   }
 
   artists.forEach((artist) => {
-    const button = document.createElement("button");
-    button.className = "artist-card";
-    button.append(
-      createArtwork(artist.artworkUrl, "artwork-artist"),
-      createTextElement("strong", "artist-title", artist.name),
-      createTextElement("span", "artist-summary", `${formatAlbumCount(artist.albums.length)} · ${formatTrackCount(artist.tracks.length)}`)
-    );
-    button.addEventListener("click", () => navigateLibrary({ kind: "artist", name: artist.name }));
-    trackList.append(button);
+    trackList.append(createArtistCollectionItem(artist));
   });
+}
+
+function createArtistCollectionItem(artist: Artist): HTMLElement {
+  if (collectionViewMode === "list") {
+    const row = document.createElement("article");
+    row.className = "collection-list-row";
+    const open = document.createElement("button");
+    open.className = "collection-list-open";
+    const copy = document.createElement("span");
+    copy.className = "collection-list-copy";
+    copy.append(
+      createTextElement("strong", "", artist.name),
+      createTextElement("span", "", `${formatAlbumCount(artist.albums.length)} · ${formatTrackCount(artist.tracks.length)}`)
+    );
+    const summary = summarizeCollectionTracks(artist.tracks);
+    const information = document.createElement("span");
+    information.className = "collection-list-information";
+    information.append(
+      createTextElement("strong", "", formatLongDuration(summary.durationSeconds)),
+      createTextElement("span", "", formatCollectionQuality(summary))
+    );
+    open.append(createArtwork(artist.artworkUrl, "artwork-collection-list artwork-collection-artist"), copy, information);
+    open.addEventListener("click", () => navigateLibrary({ kind: "artist", name: artist.name }));
+    const play = createCollectionActionButton("play", `${t("playArtist")}: ${artist.name}`);
+    play.addEventListener("click", () => playArtist(artist));
+    const more = createMoreButton(t("artistOptions", { name: artist.name }));
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openArtistContextMenu(artist, more);
+    });
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      openArtistContextMenu(artist, { x: event.clientX, y: event.clientY });
+    });
+    row.append(open, play, more);
+    return row;
+  }
+
+  const button = document.createElement("button");
+  button.className = "artist-card";
+  button.append(
+    createArtwork(artist.artworkUrl, "artwork-artist"),
+    createTextElement("strong", "artist-title", artist.name),
+    createTextElement("span", "artist-summary", `${formatAlbumCount(artist.albums.length)} · ${formatTrackCount(artist.tracks.length)}`)
+  );
+  button.addEventListener("click", () => navigateLibrary({ kind: "artist", name: artist.name }));
+  button.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openArtistContextMenu(artist, { x: event.clientX, y: event.clientY });
+  });
+  return button;
+}
+
+function createCollectionActionButton(icon: IconName, label: string): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "collection-list-action";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.append(createIcon(icon));
+  return button;
+}
+
+function playArtist(artist: Artist): void {
+  const firstTrack = artist.tracks[0];
+  if (!firstTrack) return;
+  void playTrack(firstTrack, artist.tracks);
 }
 
 function showArtistDetail(artist: Artist): void {
@@ -1443,12 +1678,24 @@ function showArtistDetail(artist: Artist): void {
   hero.className = "album-hero";
   const details = document.createElement("div");
   details.className = "album-hero-copy";
+  const actions = document.createElement("div");
+  actions.className = "album-detail-actions";
+  const play = document.createElement("button");
+  play.className = "primary-button album-play-action";
+  play.append(createIcon("play"), document.createTextNode(t("playArtist")));
+  play.addEventListener("click", () => playArtist(artist));
+  actions.append(play);
   details.append(
     createTextElement("span", "eyebrow", t("artist")),
     createTextElement("h2", "", artist.name),
-    createTextElement("p", "album-artist", `${formatAlbumCount(artist.albums.length)} · ${formatTrackCount(artist.tracks.length)}`)
+    createTextElement("p", "album-artist", `${formatAlbumCount(artist.albums.length)} · ${formatTrackCount(artist.tracks.length)}`),
+    actions
   );
   hero.append(createArtwork(artist.artworkUrl, "artwork-hero artwork-artist-hero"), details);
+  hero.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openArtistContextMenu(artist, { x: event.clientX, y: event.clientY });
+  });
 
   const albumsHeading = createTextElement("h3", "section-title", t("albums"));
   const albumGrid = document.createElement("div");
@@ -1462,6 +1709,10 @@ function showArtistDetail(artist: Artist): void {
       createTextElement("span", "album-artist", formatTrackCount(album.tracks.length))
     );
     button.addEventListener("click", () => navigateLibrary({ kind: "album", key: album.key }));
+    button.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      openAlbumContextMenu(album, { x: event.clientX, y: event.clientY });
+    });
     albumGrid.append(button);
   });
 
@@ -1552,6 +1803,60 @@ function createMoreButton(label: string): HTMLButtonElement {
   button.setAttribute("aria-label", label);
   button.append(createIcon("more"));
   return button;
+}
+
+function openAlbumContextMenu(album: Album, anchor: HTMLElement | { x: number; y: number }): void {
+  const artists = summarizeCollectionTracks(album.tracks).artists;
+  const items: ContextMenuItem[] = [
+    { label: t("playAlbum"), icon: "play", action: () => playAlbum(album) },
+    { label: t("openFileLocation"), icon: "folder", action: () => void revealTrackFile(album.tracks[0]!) },
+    { label: t("albumMetadata"), icon: "info", action: () => openAlbumMetadata(album) },
+    { label: t("searchAlbumGoogle"), icon: "search", divider: true, action: () => void openGoogleSearch(`"${album.title}" ${album.artist}`) }
+  ];
+  for (const artist of artists) {
+    items.push({
+      label: t("searchArtistGoogle", { artist }),
+      icon: "artist",
+      action: () => void openGoogleSearch(artist)
+    });
+  }
+  showContextMenu(items, anchor);
+}
+
+function openArtistContextMenu(artist: Artist, anchor: HTMLElement | { x: number; y: number }): void {
+  showContextMenu([
+    { label: t("playArtist"), icon: "play", action: () => playArtist(artist) },
+    { label: t("searchArtistGoogle", { artist: artist.name }), icon: "search", divider: true, action: () => void openGoogleSearch(artist.name) }
+  ], anchor);
+}
+
+async function openGoogleSearch(query: string): Promise<void> {
+  try {
+    await window.hires.searchGoogle(query);
+  } catch (error) {
+    folderLabel.textContent = t("googleSearchFailed", { error: formatErrorMessage(error) });
+  }
+}
+
+function openAlbumMetadata(album: Album): void {
+  const summary = summarizeCollectionTracks(album.tracks);
+  metadataTitle.textContent = album.title;
+  metadataSubtitle.textContent = album.artist;
+  metadataBody.replaceChildren();
+  const rows: Array<[string, string]> = [
+    [t("metadataAlbumArtist"), album.artist],
+    [t("metadataArtists"), summary.artists.join(", ") || t("unknownArtist")],
+    [t("metadataTracks"), formatTrackCount(album.tracks.length)],
+    [t("metadataDuration"), formatLongDuration(summary.durationSeconds)],
+    [t("metadataFormats"), summary.formats.join(", ") || "—"],
+    [t("metadataBitDepths"), summary.bitsPerSample.length ? summary.bitsPerSample.map((bits) => `${bits}-bit`).join(", ") : "—"],
+    [t("metadataSampleRates"), summary.sampleRates.length ? summary.sampleRates.map(formatSampleRate).join(", ") : "—"],
+    [t("metadataDiscs"), String(Math.max(1, summary.discCount))]
+  ];
+  for (const [label, value] of rows) {
+    metadataBody.append(createTextElement("dt", "", label), createTextElement("dd", "", value));
+  }
+  metadataDialog.showModal();
 }
 
 function openTrackContextMenu(track: Track, anchor: HTMLElement | { x: number; y: number }, playlistId?: string): void {
@@ -2511,6 +2816,35 @@ async function playLocalTrack(track: Track, startTime = 0, resetSource = true): 
   }
 }
 
+function handleLocalMediaError(): void {
+  const track = selectedTrack;
+  if (!track || currentCastState.connected || player.dataset.trackId !== track.id) return;
+  const duration = Number.isFinite(player.duration) && player.duration > 0
+    ? player.duration
+    : track.durationSeconds ?? 0;
+  const mediaError = player.error;
+  tracePlayback("local-media-error", {
+    trackId: track.id,
+    currentTime: player.currentTime,
+    duration,
+    mediaErrorCode: mediaError?.code,
+    mediaErrorMessage: mediaError?.message
+  });
+  if (localMediaErrorReachedEffectiveEnd(player.currentTime, duration)) {
+    advanceAfterLocalTerminal("local-media-error-near-end");
+  }
+}
+
+function advanceAfterLocalTerminal(trigger: "local-ended" | "local-media-error-near-end"): void {
+  const trackId = selectedTrack?.id;
+  if (!trackId || currentCastState.connected || player.dataset.trackId !== trackId) return;
+  if (localTerminalAdvanceTrackId === trackId) return;
+  localTerminalAdvanceTrackId = trackId;
+  void playNext(true, trigger).finally(() => {
+    if (localTerminalAdvanceTrackId === trackId) localTerminalAdvanceTrackId = undefined;
+  });
+}
+
 function shouldPrepareLocalFallback(error: unknown): boolean {
   if (error instanceof DOMException && error.name === "NotSupportedError") return true;
   const message = error instanceof Error ? `${error.name} ${error.message}` : String(error);
@@ -2808,10 +3142,23 @@ function setActiveTab(tab: LibraryView): void {
   playlistsTab.classList.toggle("active", tab === "playlists");
   aboutTab.classList.toggle("active", tab === "about");
   viewTabs.closest(".library-toolbar")?.classList.toggle("about-active", tab === "about");
+  const collectionActive = tab === "albums" || tab === "artists";
+  libraryToolbar.classList.toggle("collection-active", collectionActive);
   trackSortControl.hidden = tab !== "tracks";
   trackOrderControl.hidden = tab !== "tracks";
+  collectionViewControls.hidden = !collectionActive;
+  syncCollectionViewControls();
   positionActiveTabIndicator();
   if (changed) requestAnimationFrame(() => window.scrollTo({ top: viewScrollPositions[tab] ?? 0 }));
+}
+
+function syncCollectionViewControls(): void {
+  collectionOrderSelect.value = collectionSortDirection;
+  collectionViewSelect.value = collectionViewMode;
+  collectionSizeSelect.value = collectionGridSize;
+  const sizeUnavailable = collectionViewMode === "list";
+  collectionSizeSelect.disabled = sizeUnavailable;
+  collectionSizeControl.classList.toggle("control-disabled", sizeUnavailable);
 }
 
 function normalizeTrackSort(value: string | null): TrackSort {
@@ -3297,11 +3644,26 @@ function createArtwork(url: string | undefined, className: string): HTMLElement 
   if (!url) return createArtworkPlaceholder(className);
   const image = document.createElement("img");
   image.className = `artwork ${className}`;
-  image.src = url;
+  image.dataset.artworkUrl = url;
   image.alt = t("artworkAlt");
   image.loading = "lazy";
-  image.addEventListener("error", () => image.replaceWith(createArtworkPlaceholder(className)));
+  image.decoding = "async";
+  image.addEventListener("error", () => {
+    if (!image.hasAttribute("src")) return;
+    releaseManagedArtwork(image);
+    image.replaceWith(createArtworkPlaceholder(className));
+  });
+  artworkObserver.observe(image);
   return image;
+}
+
+function releaseManagedArtwork(image: HTMLImageElement): void {
+  const timer = artworkReleaseTimers.get(image);
+  if (timer !== undefined) clearTimeout(timer);
+  artworkReleaseTimers.delete(image);
+  artworkVisibility.delete(image);
+  artworkObserver.unobserve(image);
+  image.removeAttribute("src");
 }
 
 function createArtworkPlaceholder(className: string): HTMLElement {
@@ -3487,6 +3849,18 @@ function formatQuality(track: Track): string {
   return `${bitDepth} / ${sampleRate}`;
 }
 
+function formatCollectionQuality(summary: ReturnType<typeof summarizeCollectionTracks>): string {
+  const parts: string[] = [];
+  if (summary.formats.length) parts.push(summary.formats.join("/"));
+  if (summary.bitsPerSample.length) parts.push(`${summary.bitsPerSample.join("/")}-bit`);
+  if (summary.sampleRates.length) parts.push(summary.sampleRates.map(formatSampleRate).join("/"));
+  return parts.join(" · ") || "—";
+}
+
+function formatSampleRate(sampleRate: number): string {
+  return `${Number((sampleRate / 1000).toFixed(1))} kHz`;
+}
+
 function setNowPlayingArtist(artist?: string): void {
   nowArtist.textContent = artist?.trim() || "—";
   scheduleNowPlayingMarquees();
@@ -3572,4 +3946,15 @@ function formatBytes(bytes?: number): string {
 function formatDuration(seconds?: number): string {
   if (seconds == null || !Number.isFinite(seconds)) return "—:—";
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+}
+
+function formatLongDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "—:—";
+  const rounded = Math.floor(seconds);
+  const hours = Math.floor(rounded / 3600);
+  const minutes = Math.floor((rounded % 3600) / 60);
+  const remainingSeconds = rounded % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")}`
+    : `${minutes}:${String(remainingSeconds).padStart(2, "0")}`;
 }

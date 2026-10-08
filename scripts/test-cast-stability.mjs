@@ -151,6 +151,53 @@ test("FINISHED remains valid for IDLE, but is not inherited by a playing new tra
   assert.equal(controller.getState().idleReason, undefined);
 });
 
+test("direct playback recovery restores the active track identity before retrying", async () => {
+  const { controller } = receiver();
+  controller.state = { connected: true, deviceId: "speaker", playerState: "IDLE" };
+  controller.rememberDelivery = () => {};
+  let attempts = 0;
+  controller.tryDirectCandidates = async () => {
+    attempts += 1;
+    if (attempts === 1) return false;
+    assert.equal(controller.getState().currentTrackId, "a");
+    assert.equal(controller.getState().duration, 120);
+    return true;
+  };
+  controller.recoverCurrentDevice = async () => {
+    controller.state = { connected: true, deviceId: "speaker", playerState: "IDLE" };
+    return true;
+  };
+
+  const result = await controller.castTrack(track("a"));
+  assert.equal(attempts, 2);
+  assert.equal(result.currentTrackId, "a");
+  assert.equal(result.duration, 120);
+});
+
+test("queue playback recovery restores the active track identity before retrying", async () => {
+  const { controller } = receiver();
+  controller.state = { connected: true, deviceId: "speaker", playerState: "IDLE" };
+  controller.queueAllowed = true;
+  controller.rememberDelivery = () => {};
+  let attempts = 0;
+  controller.tryQueueLoad = async () => {
+    attempts += 1;
+    if (attempts === 1) return false;
+    assert.equal(controller.getState().currentTrackId, "a");
+    assert.equal(controller.getState().duration, 120);
+    return true;
+  };
+  controller.recoverCurrentDevice = async () => {
+    controller.state = { connected: true, deviceId: "speaker", playerState: "IDLE" };
+    return true;
+  };
+
+  const result = await controller.castQueue(request);
+  assert.equal(attempts, 2);
+  assert.equal(result.currentTrackId, "a");
+  assert.equal(result.duration, 120);
+});
+
 test("a compact next-track status advances the retained queue current marker", () => {
   const { controller } = receiver();
   controller.state = {

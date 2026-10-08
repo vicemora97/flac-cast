@@ -2,7 +2,7 @@
 
 ## About and credits
 
-Open **About**, the final library tab, to see the installed version, project credits, core technologies, and a shortcut to the GitHub repository. The view is available in English and Spanish and does not modify the music library.
+Open **About**, the final library tab, to see the installed version, project credits, core technologies, and a shortcut to the GitHub repository. Installed Windows builds also show **Uninstall Flac Cast**, which starts the same uninstaller registered under **Windows Settings → Apps → Installed apps**. The view is available in English and Spanish and does not modify the music library.
 
 ## First launch
 
@@ -40,11 +40,13 @@ Recently-added sorting records when Flac Cast first discovers a new path during 
 
 ### Albums
 
-The Albums tab shows an artwork grid. Tracks are grouped by album title and album artist, so guest and featured performers do not split one release into multiple cards. When an album-artist tag is unavailable, the track artist remains the safe fallback. Opening an album displays its metadata and numbered track list. Selecting a track creates a scheduled queue from that album.
+The Albums tab supports A–Z/Z–A ordering and persistent Grid or List layouts. Grid cards can be Large, Medium, or Small; List adds track count, total duration, formats, bit depths, and sample rates. Tracks are grouped by album title and album artist, so guest and featured performers do not split one release into multiple cards. When an album-artist tag is unavailable, the track artist remains the safe fallback. Opening an album displays its metadata and numbered track list. Selecting a track or using **Play album** creates a scheduled queue from that album.
+
+Right-click an album to play it, open the first track's file location, inspect aggregate album metadata, or search Google for the album and its participating artists.
 
 ### Artists
 
-The Artists tab groups the library by artist and lists both albums and tracks in the detail view.
+The Artists tab has the same A–Z/Z–A and Grid/List controls. Its List layout adds album count, track count, total duration, and available quality information. Artist detail views list both albums and tracks and include **Play artist**. Right-click an artist to start playback or search for that artist on Google.
 
 ### Playlists
 

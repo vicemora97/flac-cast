@@ -12,8 +12,8 @@ The application does not upload music to a cloud service. Local playback uses a 
 - Multiple local, mapped-drive, UNC, and NAS library folders.
 - Recursive FLAC, WAV, MP3, M4A/ALAC, AAC, Ogg, Opus, and AIFF indexing with an incremental metadata cache.
 - Embedded artwork plus `cover`, `folder`, `front`, and `album` sidecar artwork.
-- Track, album, artist, playlist, and search views, with Back/Forward navigation and direct artist/album shortcuts from each track menu.
-- Artist, title, album, audio-quality, and recently-added sorting with an independent ascending/descending order.
+- Track, album, artist, playlist, and search views, with Back/Forward navigation, album/artist grid and list layouts, adjustable card sizes, and contextual actions.
+- Artist, title, album, audio-quality, and recently-added track sorting, plus independent A–Z/Z–A ordering for Albums and Artists.
 - Local playback with previous, next, shuffle, contextual list repeat, and track repeat.
 - A FIFO manually-added queue layered above the scheduled playback queue.
 - Synced lyrics through LRCLIB, with instrumental-track detection and an official LRCGET contribution path when a match is missing.
@@ -68,6 +68,8 @@ out/make/appimage/Flac-Cast-Linux-x86_64.AppImage
 ```
 
 The current Windows installer is unsigned, and the macOS build is not Developer ID signed or notarized. Smart App Control, SmartScreen, or Gatekeeper may block these artifacts. Development can continue from a source checkout; public distribution should use trusted platform signing. The Linux AppImage is likewise unsigned and runs with `--no-sandbox`, since Electron's setuid sandbox helper cannot work once packaged inside an AppImage.
+
+The Windows Setup includes Squirrel's uninstaller. Remove Flac Cast from **Windows Settings → Apps → Installed apps**, or open Flac Cast's **About** tab and choose **Uninstall Flac Cast**. Uninstalling the application never deletes music files.
 
 ## Data location
 
