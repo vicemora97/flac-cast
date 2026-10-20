@@ -569,17 +569,16 @@ queueClear.addEventListener("click", clearUpcomingQueue);
 lyricsButton.addEventListener("click", () => void handleLyricsButton());
 
 async function handleLyricsButton(): Promise<void> {
-  if (lyricsButton.disabled || !selectedTrack) return;
+  if (!selectedTrack) return;
   if (!lyricsPanel.hidden) {
     setLyricsPanelOpen(false);
     return;
   }
-  if (lyricsViewState === "idle" || lyricsViewState === "error") await loadLyrics(selectedTrack);
-  if (lyricsViewState === "idle" || lyricsViewState === "loading" || lyricsViewState === "error") return;
   castPanel.hidden = true;
   libraryPanel.hidden = true;
   setQueuePanelOpen(false);
   setLyricsPanelOpen(true);
+  if (lyricsViewState === "idle" || lyricsViewState === "error") await loadLyrics(selectedTrack);
 }
 lyricsClose.addEventListener("click", () => setLyricsPanelOpen(false));
 playlistEditCancel.addEventListener("click", closePlaylistEditDialog);
@@ -2892,8 +2891,8 @@ async function loadLyrics(track: Track): Promise<void> {
   activeLyricsLine = -1;
   lyricsButton.disabled = true;
   lyricsButton.title = t("searchingLyrics");
-  lyricsButton.classList.remove("active");
-  lyricsButton.setAttribute("aria-expanded", "false");
+  lyricsButton.classList.add("active");
+  lyricsButton.setAttribute("aria-expanded", "true");
   lyricsTitle.textContent = track.title;
   lyricsArtist.textContent = displayArtist(track.artist);
   lyricsLines.replaceChildren(createTextElement("p", "lyrics-loading", t("searchingLyrics")));
@@ -2928,7 +2927,6 @@ async function loadLyrics(track: Track): Promise<void> {
     lyricsViewState = "error";
     lyricsButton.disabled = false;
     lyricsButton.title = t("lyricsFailed");
-    setLyricsPanelOpen(false);
     renderLyricsMessage(t("lyricsFailed"));
   }
 }
@@ -3041,11 +3039,7 @@ function updateLyricsSync(currentTime: number): void {
 }
 
 function setLyricsPanelOpen(open: boolean): void {
-  const visible = open
-    && !lyricsButton.disabled
-    && lyricsViewState !== "idle"
-    && lyricsViewState !== "loading"
-    && lyricsViewState !== "error";
+  const visible = open && selectedTrack != null;
   lyricsPanel.hidden = !visible;
   lyricsButton.classList.toggle("active", visible);
   lyricsButton.setAttribute("aria-expanded", String(visible));

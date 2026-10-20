@@ -4,14 +4,16 @@ import { dirname, join } from "node:path";
 import type { LyricsLine, LyricsLookupResult, LyricsTrack, SyncedLyrics } from "../shared/contracts.js";
 
 const FOUND_TTL = 180 * 24 * 60 * 60 * 1000;
-const MISSING_TTL = 14 * 24 * 60 * 60 * 1000;
+const MISSING_TTL = 24 * 60 * 60 * 1000;
+const INSTRUMENTAL_TTL = 30 * 24 * 60 * 60 * 1000;
 const REQUEST_SPACING = 350;
+const MINIMUM_CANDIDATE_SCORE = 140;
 
 type FoundEntry = { status: "found"; fetchedAt: number; lyrics: SyncedLyrics };
 type MissingEntry = { status: "missing"; fetchedAt: number };
 type InstrumentalEntry = { status: "instrumental"; fetchedAt: number };
 type CacheEntry = FoundEntry | MissingEntry | InstrumentalEntry;
-type LyricsCache = { version: 4; entries: Record<string, CacheEntry> };
+type LyricsCache = { version: 5; entries: Record<string, CacheEntry> };
 type LrclibResponse = {
   trackName?: unknown;
   artistName?: unknown;
@@ -40,7 +42,7 @@ export class LyricsService {
 
   async getSyncedLyrics(track: LyricsTrack): Promise<LyricsLookupResult> {
     const duration = Math.round(track.durationSeconds ?? 0);
-    if (!track.title.trim() || !track.artist.trim() || !track.album.trim() || duration <= 0) return { status: "missing" };
+    if (!track.title.trim() || !track.artist.trim()) return { status: "missing" };
     const key = createTrackKey(track, duration);
     const cached = await this.getCached(key);
     if (cached !== "expired") return cached;
@@ -60,31 +62,40 @@ export class LyricsService {
   }
 
   private async fetchLyrics(track: LyricsTrack, duration: number, key: string): Promise<LyricsLookupResult> {
-    const url = new URL("https://lrclib.net/api/get");
-    url.searchParams.set("track_name", track.title);
-    url.searchParams.set("artist_name", track.artist);
-    url.searchParams.set("album_name", track.album);
-    url.searchParams.set("duration", String(duration));
-    const exactResponse = await this.request(url);
-    if (exactResponse.status !== 404 && !exactResponse.ok) throw new Error(`LRCLIB respondió HTTP ${exactResponse.status}`);
-    const exact = exactResponse.ok ? await exactResponse.json() as LrclibResponse : undefined;
+    let exact: LrclibResponse | undefined;
+    if (track.album.trim() && duration > 0) {
+      const url = new URL("https://lrclib.net/api/get");
+      url.searchParams.set("track_name", track.title);
+      url.searchParams.set("artist_name", track.artist);
+      url.searchParams.set("album_name", track.album);
+      url.searchParams.set("duration", String(duration));
+      const exactResponse = await this.request(url);
+      if (exactResponse.status !== 404 && !exactResponse.ok) throw new Error(`LRCLIB respondió HTTP ${exactResponse.status}`);
+      exact = exactResponse.ok ? await exactResponse.json() as LrclibResponse : undefined;
+    }
     const exactLines = parseResponseLines(exact);
     if (exact && exactLines.length > 0) {
       const result = await this.rememberFound(key, track, exact, exactLines);
       return result;
     }
 
-    const searchUrl = new URL("https://lrclib.net/api/search");
-    searchUrl.searchParams.set("track_name", track.title);
-    searchUrl.searchParams.set("artist_name", track.artist);
-    const searchResponse = await this.request(searchUrl);
-    if (!searchResponse.ok) throw new Error(`LRCLIB respondió HTTP ${searchResponse.status}`);
-    const rawCandidates = await searchResponse.json() as unknown;
-    const candidates = Array.isArray(rawCandidates) ? rawCandidates as LrclibResponse[] : [];
-    let synchronized = selectBestSynchronizedCandidate(candidates, track, duration);
+    const candidates: LrclibResponse[] = [];
+    const artistTerms = artistSearchTerms(track.artist);
+    let synchronized: ReturnType<typeof selectBestSynchronizedCandidate> = undefined;
+    for (const artistName of artistTerms.slice(0, 2)) {
+      const searchUrl = new URL("https://lrclib.net/api/search");
+      searchUrl.searchParams.set("track_name", track.title);
+      searchUrl.searchParams.set("artist_name", artistName);
+      const searchResponse = await this.request(searchUrl);
+      if (!searchResponse.ok) throw new Error(`LRCLIB respondió HTTP ${searchResponse.status}`);
+      const rawCandidates = await searchResponse.json() as unknown;
+      if (Array.isArray(rawCandidates)) candidates.push(...rawCandidates as LrclibResponse[]);
+      synchronized = selectBestSynchronizedCandidate(candidates, track, duration);
+      if (synchronized) break;
+    }
     if (!synchronized) {
       const broadSearchUrl = new URL("https://lrclib.net/api/search");
-      broadSearchUrl.searchParams.set("q", track.title);
+      broadSearchUrl.searchParams.set("q", `${track.title} ${artistTerms[0] ?? track.artist}`);
       const broadSearchResponse = await this.request(broadSearchUrl);
       if (!broadSearchResponse.ok) throw new Error(`LRCLIB respondió HTTP ${broadSearchResponse.status}`);
       const rawBroadCandidates = await broadSearchResponse.json() as unknown;
@@ -143,7 +154,11 @@ export class LyricsService {
     const cache = await this.readCache();
     const entry = cache.entries[key];
     if (!entry) return "expired";
-    const ttl = entry.status === "found" ? FOUND_TTL : MISSING_TTL;
+    const ttl = entry.status === "found"
+      ? FOUND_TTL
+      : entry.status === "instrumental"
+        ? INSTRUMENTAL_TTL
+        : MISSING_TTL;
     if (Date.now() - entry.fetchedAt > ttl) return "expired";
     if (entry.status === "found") return { status: "found", lyrics: entry.lyrics };
     return { status: entry.status };
@@ -169,19 +184,20 @@ export class LyricsService {
         version?: unknown;
         entries?: Record<string, CacheEntry>;
       };
-      if (parsed.version === 4 && parsed.entries && typeof parsed.entries === "object") {
-        this.cache = { version: 4, entries: parsed.entries as Record<string, CacheEntry> };
+      if (parsed.version === 5 && parsed.entries && typeof parsed.entries === "object") {
+        this.cache = { version: 5, entries: parsed.entries as Record<string, CacheEntry> };
         return this.cache;
       }
-      if ((parsed.version === 1 || parsed.version === 2 || parsed.version === 3) && parsed.entries && typeof parsed.entries === "object") {
+      if ((parsed.version === 1 || parsed.version === 2 || parsed.version === 3 || parsed.version === 4)
+        && parsed.entries && typeof parsed.entries === "object") {
         const entries = Object.fromEntries(
-          Object.entries(parsed.entries).filter(([, entry]) => entry.status === "found")
+          Object.entries(parsed.entries).filter(([, entry]) => entry.status === "found" || entry.status === "instrumental")
         ) as Record<string, CacheEntry>;
-        this.cache = { version: 4, entries };
+        this.cache = { version: 5, entries };
         return this.cache;
       }
     } catch { /* La primera consulta comienza con un caché vacío. */ }
-    this.cache = { version: 4, entries: {} };
+    this.cache = { version: 5, entries: {} };
     return this.cache;
   }
 }
@@ -202,32 +218,54 @@ function selectBestSynchronizedCandidate(
 ): { payload: LrclibResponse; lines: LyricsLine[] } | undefined {
   return candidates
     .map((payload) => ({ payload, lines: parseResponseLines(payload), score: scoreCandidate(payload, track, duration) }))
-    .filter((candidate) => candidate.lines.length > 0 && candidate.score >= 100)
+    .filter((candidate) => candidate.lines.length > 0 && candidate.score >= MINIMUM_CANDIDATE_SCORE)
     .sort((a, b) => b.score - a.score)[0];
 }
 
 function isStrongCandidate(candidate: LrclibResponse, track: LyricsTrack, duration: number): boolean {
-  return scoreCandidate(candidate, track, duration) >= 100;
+  return scoreCandidate(candidate, track, duration) >= MINIMUM_CANDIDATE_SCORE;
 }
 
-function scoreCandidate(candidate: LrclibResponse, track: LyricsTrack, duration: number): number {
+export function scoreCandidate(candidate: LrclibResponse, track: LyricsTrack, duration: number): number {
   const candidateTitle = normalizeLookupText(candidate.trackName);
   const candidateArtist = normalizeLookupText(candidate.artistName);
   const title = normalizeLookupText(track.title);
   const artist = normalizeLookupText(track.artist);
-  if (!candidateTitle || !candidateArtist || candidateArtist !== artist) return 0;
+  if (!candidateTitle || !candidateArtist || !artist) return 0;
   const titleScore = candidateTitle === title
     ? 100
     : candidateTitle.includes(title) || title.includes(candidateTitle)
-      ? 70
+      ? 72
       : 0;
   if (titleScore === 0) return 0;
 
+  const candidateArtists = artistSearchTerms(String(candidate.artistName ?? ""));
+  const requestedArtists = artistSearchTerms(track.artist);
+  const artistScore = candidateArtist === artist
+    ? 55
+    : requestedArtists.some((value) => candidateArtists.includes(value))
+      ? 45
+      : candidateArtist.length >= 4 && artist.length >= 4
+        && (candidateArtist.includes(artist) || artist.includes(candidateArtist))
+        ? 38
+        : 0;
+  if (artistScore === 0) return 0;
+
   const candidateDuration = typeof candidate.duration === "number" ? candidate.duration : Number(candidate.duration);
-  const durationDifference = Number.isFinite(candidateDuration) ? Math.abs(candidateDuration - duration) : Number.POSITIVE_INFINITY;
+  const durationDifference = duration > 0 && Number.isFinite(candidateDuration)
+    ? Math.abs(candidateDuration - duration)
+    : Number.POSITIVE_INFINITY;
   const albumMatches = normalizeLookupText(candidate.albumName) === normalizeLookupText(track.album);
-  if (durationDifference > 15 && !albumMatches) return 0;
-  return titleScore + (albumMatches ? 25 : 0) + Math.max(0, 45 - durationDifference * 4);
+  if (durationDifference > 25 && !albumMatches && duration > 0) return 0;
+  const durationScore = Number.isFinite(durationDifference) ? Math.max(0, 40 - durationDifference * 2) : 0;
+  return titleScore + artistScore + (albumMatches ? 20 : 0) + durationScore;
+}
+
+export function artistSearchTerms(value: string): string[] {
+  const terms = [value, ...value.split(/\b(?:feat(?:uring)?|ft)\.?\b|[;&,/]|\s+x\s+/iu)]
+    .map(normalizeLookupText)
+    .filter((term) => term.length >= 2);
+  return [...new Set(terms)];
 }
 
 function normalizeLookupText(value: unknown): string {
@@ -236,7 +274,7 @@ function normalizeLookupText(value: unknown): string {
     : "";
 }
 
-function createTrackKey(track: LyricsTrack, duration: number): string {
+export function createTrackKey(track: LyricsTrack, duration: number): string {
   const signature = [track.title, track.artist, track.album]
     .map((value) => value.normalize("NFKC").trim().replace(/\s+/g, " ").toLocaleLowerCase())
     .concat(String(duration))

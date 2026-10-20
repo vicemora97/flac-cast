@@ -25,6 +25,7 @@
     "test:cast-stability": "node --test scripts/test-cast-stability.mjs",
     "test:collection-view": "node --test scripts/test-collection-view.mjs",
     "test:local-playback-state": "node --test scripts/test-local-playback-state.mjs",
+    "test:lyrics": "node --test scripts/test-lyrics.mjs",
     "licenses:check": "node scripts/check-licenses.mjs",
     "generate:icon": "node scripts/generate-icon.mjs",
     "package:win": "npm run build && npm run generate:icon && node scripts/package-windows.mjs",
