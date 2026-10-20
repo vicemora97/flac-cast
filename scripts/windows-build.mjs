@@ -17,7 +17,7 @@ export function packageWindows() {
     asar: { unpack: "**/node_modules/ffmpeg-static/**" },
     prune: true,
     ignore: [
-      /^\/(?:src|docs|scripts|out)(?:\/|$)/,
+      /^\/(?:src|src-tauri|docs|scripts|out)(?:\/|$)/,
       /^\/(?:README\.md|tsconfig\.json)$/
     ],
     win32metadata: {
