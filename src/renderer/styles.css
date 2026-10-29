@@ -49,12 +49,14 @@ header button:disabled { opacity: .55; cursor: wait; }
 .language-control .control-icon { width: 17px; height: 17px; }
 .language-control select { border: 0; border-radius: 999px; padding: 5px 8px; color: #eef1e9; background: #292d28; font: inherit; cursor: pointer; outline: none; }
 .language-control select:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
-main { padding: 22px 44px; }
-.track-index { position: fixed; z-index: 17; top: 160px; right: 12px; bottom: 118px; display: flex; width: 28px; flex-direction: column; align-items: center; gap: 1px; padding: 8px 0; overflow-y: auto; scrollbar-width: none; transition: top .16s ease; }
+main { padding: 22px 86px 22px 44px; }
+.track-index { position: fixed; z-index: 17; top: 160px; right: 12px; bottom: 118px; display: flex; width: 66px; flex-direction: column; align-items: center; gap: 1px; padding: 5px 0; overflow-y: auto; scrollbar-width: none; transition: top .16s ease; }
 .track-index::-webkit-scrollbar { display: none; }
-.track-index-item { display: grid; flex: 0 0 17px; width: 28px; min-height: 17px; place-items: center; padding: 0 1px; border: 0; border-radius: 6px; color: var(--muted); background: color-mix(in srgb, var(--panel) 88%, transparent); font-size: 7.5px; font-weight: 800; line-height: 1; cursor: pointer; }
+.track-index-spread { justify-content: space-between; }
+.track-index-item { display: grid; flex: 0 0 22px; width: 62px; min-height: 22px; place-items: center; padding: 0 4px; border: 0; border-radius: 7px; color: #c9cec4; background: color-mix(in srgb, var(--panel) 90%, transparent); font-size: 11px; font-weight: 850; line-height: 1; text-shadow: 0 1px 4px rgba(0, 0, 0, .7); cursor: pointer; white-space: nowrap; }
+.track-index[data-kind="quality"] .track-index-item, .track-index[data-kind="added"] .track-index-item { font-size: 10.5px; font-variant-numeric: tabular-nums; }
 .track-index-item:hover:not(:disabled), .track-index-item:focus-visible { color: #11150d; background: var(--accent); outline: none; }
-.track-index-item:disabled { opacity: .2; cursor: default; }
+.track-index-item:disabled { opacity: .22; cursor: default; }
 .library-toolbar { position: sticky; z-index: 18; top: 0; display: grid; grid-template-columns: auto minmax(200px, 390px) auto auto minmax(150px, 1fr); align-items: center; gap: 10px; margin: -10px -10px 8px; padding: 10px; border-radius: 0 0 16px 16px; background: rgba(16, 18, 16, .96); box-shadow: 0 12px 28px rgba(0, 0, 0, .16); backdrop-filter: blur(18px); transition: transform .22s cubic-bezier(.2, .8, .2, 1), opacity .18s ease; }
 .library-toolbar.collection-active { grid-template-columns: auto minmax(200px, 390px) auto minmax(150px, 1fr); }
 .library-toolbar.scroll-hidden { opacity: 0; transform: translateY(calc(-100% - 8px)); pointer-events: none; }

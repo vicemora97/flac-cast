@@ -18,7 +18,7 @@ export function buildTrackIndex(
   language: string
 ): TrackIndexEntry[] {
   if (sort === "quality") return distinctEntries(tracks, qualityKey, qualityLabel);
-  if (sort === "added") return distinctEntries(tracks, addedKey, (track) => addedLabel(track, language));
+  if (sort === "added") return distinctEntries(tracks, addedKey, addedLabel);
 
   const firstByLetter = new Map<string, string>();
   for (const track of tracks) {
@@ -60,7 +60,9 @@ function initialLetter(value: string): string {
 }
 
 function qualityKey(track: Track): string {
-  return `${track.bitsPerSample ?? 0}:${track.sampleRate ?? 0}:${track.bitrate ?? 0}`;
+  if (track.bitsPerSample || track.sampleRate) return `${track.bitsPerSample ?? 0}:${track.sampleRate ?? 0}`;
+  if (track.bitrate) return `bitrate:${Math.round(track.bitrate / 1000)}`;
+  return "unknown";
 }
 
 function qualityLabel(track: Track): string {
@@ -80,9 +82,9 @@ function addedKey(track: Track): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function addedLabel(track: Track, language: string): string {
+function addedLabel(track: Track): string {
   if (!track.addedAtMs) return "—";
   const date = new Date(track.addedAtMs);
   if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat(language, { month: "short", year: "2-digit" }).format(date).replace(" ", " ");
+  return `${String(date.getMonth() + 1).padStart(2, "0")}/${String(date.getFullYear()).slice(-2)}`;
 }

@@ -44,8 +44,8 @@ test("reverses the alphabet rail with descending alphabetical order", () => {
 
 test("uses the available quality groups in their current sorted order", () => {
   const tracks = [
-    track("hi1", "High", "Artist", "Album", { bitsPerSample: 24, sampleRate: 192000 }),
-    track("hi2", "High two", "Artist", "Album", { bitsPerSample: 24, sampleRate: 192000 }),
+    track("hi1", "High", "Artist", "Album", { bitsPerSample: 24, sampleRate: 192000, bitrate: 9234000 }),
+    track("hi2", "High two", "Artist", "Album", { bitsPerSample: 24, sampleRate: 192000, bitrate: 8712000 }),
     track("cd", "CD", "Artist", "Album", { bitsPerSample: 16, sampleRate: 44100 })
   ];
   assert.deepEqual(buildTrackIndex(tracks, "quality", "desc", "en").map(({ label, trackId }) => ({ label, trackId })), [
@@ -62,6 +62,6 @@ test("groups recently added tracks by month without duplicating a month", () => 
   ];
   const entries = buildTrackIndex(tracks, "added", "desc", "en-US");
   assert.deepEqual(entries.map((entry) => entry.trackId), ["oct1", "sep"]);
-  assert.match(entries[0].label, /Oct/i);
-  assert.match(entries[1].label, /Sep/i);
+  assert.equal(entries[0].label, "10/26");
+  assert.equal(entries[1].label, "09/26");
 });

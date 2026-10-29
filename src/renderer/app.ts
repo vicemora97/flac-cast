@@ -1470,6 +1470,7 @@ function showTracks(): void {
 function renderTrackIndex(tracks: Track[], rowsByTrackId: Map<string, HTMLElement>): void {
   trackIndex.replaceChildren();
   const entries = buildTrackIndex(tracks, trackSort, trackSortDirection, getLanguage());
+  trackIndex.dataset.kind = trackSort;
   for (const entry of entries) {
     const button = document.createElement("button");
     button.type = "button";
@@ -1496,6 +1497,7 @@ function renderTrackIndex(tracks: Track[], rowsByTrackId: Map<string, HTMLElemen
 function hideTrackIndex(): void {
   trackIndex.hidden = true;
   trackIndex.replaceChildren();
+  trackIndex.classList.remove("track-index-spread");
 }
 
 function positionTrackIndex(): void {
@@ -1505,6 +1507,8 @@ function positionTrackIndex(): void {
     ? 8
     : libraryToolbar.getBoundingClientRect().bottom + 8;
   trackIndex.style.top = `${Math.round(Math.max(8, listTop, toolbarBottom))}px`;
+  trackIndex.classList.add("track-index-spread");
+  if (trackIndex.scrollHeight > trackIndex.clientHeight + 1) trackIndex.classList.remove("track-index-spread");
 }
 
 function showAlbums(): void {
