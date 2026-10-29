@@ -6,7 +6,7 @@ import { getLanguage, normalizeLanguage, setLanguage, t, type AppLanguage } from
 import { localMediaErrorReachedEffectiveEnd } from "./local-playback-state.js";
 import type { SearchTrackRecord, SearchWorkerRequest, SearchWorkerResponse } from "./search-types.js";
 import { PlayerColors } from "./player-colors.js";
-import { buildTrackIndex } from "./track-index.js";
+import { buildTrackIndex, type TrackIndexEntry } from "./track-index.js";
 
 type Artist = {
   name: string;
@@ -289,6 +289,7 @@ let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 let searchTrackSignatures = new Map<string, string>();
 let trackSort = normalizeTrackSort(localStorage.getItem("flac-cast-track-sort"));
 let trackSortDirection = normalizeSortDirection(localStorage.getItem("flac-cast-track-sort-direction"), trackSort);
+let expandedTrackIndexYear: string | undefined;
 let collectionSortDirection: CollectionSortDirection = normalizeCollectionSortDirection(localStorage.getItem("flac-cast-collection-sort-direction"));
 let collectionViewMode: CollectionViewMode = normalizeCollectionViewMode(localStorage.getItem("flac-cast-collection-view"));
 let collectionGridSize: CollectionGridSize = normalizeCollectionGridSize(localStorage.getItem("flac-cast-collection-grid-size"));
@@ -363,6 +364,7 @@ trackSortSelect.addEventListener("change", () => {
     localStorage.setItem("flac-cast-track-sort-direction", trackSortDirection);
   }
   trackSort = nextSort;
+  expandedTrackIndexYear = undefined;
   localStorage.setItem("flac-cast-track-sort", trackSort);
   renderSortDirectionOptions();
   if (searchQuery) showSearchResults();
@@ -370,6 +372,7 @@ trackSortSelect.addEventListener("change", () => {
 });
 trackOrderSelect.addEventListener("change", () => {
   trackSortDirection = normalizeSortDirection(trackOrderSelect.value, trackSort);
+  expandedTrackIndexYear = undefined;
   localStorage.setItem("flac-cast-track-sort-direction", trackSortDirection);
   renderSortDirectionOptions();
   if (searchQuery) showSearchResults();
@@ -1469,29 +1472,57 @@ function showTracks(): void {
 
 function renderTrackIndex(tracks: Track[], rowsByTrackId: Map<string, HTMLElement>): void {
   trackIndex.replaceChildren();
+  trackIndex.classList.remove("track-index-spread");
   const entries = buildTrackIndex(tracks, trackSort, trackSortDirection, getLanguage());
   trackIndex.dataset.kind = trackSort;
+  const yearEntries = entries.filter((entry) => entry.children?.length);
+  if (trackSort === "added" && yearEntries.length > 0 && !yearEntries.some((entry) => entry.key === expandedTrackIndexYear)) {
+    expandedTrackIndexYear = yearEntries[0]!.key;
+  }
   for (const entry of entries) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "track-index-item";
-    button.textContent = entry.label;
-    button.disabled = !entry.trackId;
-    const label = t("jumpToTrackGroup", { group: entry.label });
-    button.title = label;
-    button.setAttribute("aria-label", label);
-    if (entry.trackId) {
-      button.addEventListener("click", () => {
-        rowsByTrackId.get(entry.trackId!)?.scrollIntoView({
-          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-          block: "start"
-        });
+    if (entry.children?.length) {
+      const expanded = entry.key === expandedTrackIndexYear;
+      const yearButton = document.createElement("button");
+      yearButton.type = "button";
+      yearButton.className = `track-index-item track-index-year${expanded ? " active" : ""}`;
+      yearButton.textContent = entry.label;
+      yearButton.setAttribute("aria-expanded", String(expanded));
+      const label = t("showTrackIndexYear", { year: entry.label });
+      yearButton.title = label;
+      yearButton.setAttribute("aria-label", label);
+      yearButton.addEventListener("click", () => {
+        if (expandedTrackIndexYear === entry.key) return;
+        expandedTrackIndexYear = entry.key;
+        renderTrackIndex(tracks, rowsByTrackId);
       });
+      trackIndex.append(yearButton);
+      if (expanded) entry.children.forEach((month) => appendTrackIndexJump(month, rowsByTrackId, "track-index-month"));
+    } else {
+      appendTrackIndexJump(entry, rowsByTrackId);
     }
-    trackIndex.append(button);
   }
   trackIndex.hidden = entries.length === 0;
   requestAnimationFrame(positionTrackIndex);
+}
+
+function appendTrackIndexJump(entry: TrackIndexEntry, rowsByTrackId: Map<string, HTMLElement>, className = ""): void {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `track-index-item${className ? ` ${className}` : ""}`;
+  button.textContent = entry.label;
+  button.disabled = !entry.trackId;
+  const label = t("jumpToTrackGroup", { group: entry.label });
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  if (entry.trackId) {
+    button.addEventListener("click", () => {
+      rowsByTrackId.get(entry.trackId!)?.scrollIntoView({
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        block: "start"
+      });
+    });
+  }
+  trackIndex.append(button);
 }
 
 function hideTrackIndex(): void {

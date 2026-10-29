@@ -7,6 +7,7 @@ export type TrackIndexEntry = {
   key: string;
   label: string;
   trackId?: string;
+  children?: TrackIndexEntry[];
 };
 
 const ALPHABET = [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"];
@@ -15,10 +16,10 @@ export function buildTrackIndex(
   tracks: Track[],
   sort: TrackIndexSort,
   direction: TrackIndexDirection,
-  language: string
+  _language: string
 ): TrackIndexEntry[] {
   if (sort === "quality") return distinctEntries(tracks, qualityKey, qualityLabel);
-  if (sort === "added") return distinctEntries(tracks, addedKey, addedLabel);
+  if (sort === "added") return buildAddedIndex(tracks);
 
   const firstByLetter = new Map<string, string>();
   for (const track of tracks) {
@@ -75,16 +76,44 @@ function qualityLabel(track: Track): string {
   return "—";
 }
 
-function addedKey(track: Track): string {
-  if (!track.addedAtMs) return "unknown";
-  const date = new Date(track.addedAtMs);
-  if (Number.isNaN(date.getTime())) return "unknown";
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-}
-
 function addedLabel(track: Track): string {
   if (!track.addedAtMs) return "—";
   const date = new Date(track.addedAtMs);
   if (Number.isNaN(date.getTime())) return "—";
   return `${String(date.getMonth() + 1).padStart(2, "0")}/${String(date.getFullYear()).slice(-2)}`;
+}
+
+function buildAddedIndex(tracks: Track[]): TrackIndexEntry[] {
+  const entries: TrackIndexEntry[] = [];
+  const years = new Map<string, TrackIndexEntry>();
+  const months = new Map<string, Set<string>>();
+  let unknownAdded = false;
+
+  for (const track of tracks) {
+    const date = track.addedAtMs ? new Date(track.addedAtMs) : undefined;
+    if (!date || Number.isNaN(date.getTime())) {
+      if (!unknownAdded) {
+        entries.push({ key: "unknown", label: "—", trackId: track.id });
+        unknownAdded = true;
+      }
+      continue;
+    }
+
+    const yearKey = String(date.getFullYear());
+    let year = years.get(yearKey);
+    if (!year) {
+      year = { key: yearKey, label: yearKey, children: [] };
+      years.set(yearKey, year);
+      months.set(yearKey, new Set());
+      entries.push(year);
+    }
+
+    const monthKey = `${yearKey}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+    const yearMonths = months.get(yearKey)!;
+    if (yearMonths.has(monthKey)) continue;
+    yearMonths.add(monthKey);
+    year.children!.push({ key: monthKey, label: addedLabel(track), trackId: track.id });
+  }
+
+  return entries;
 }

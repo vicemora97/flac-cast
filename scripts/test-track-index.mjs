@@ -54,14 +54,20 @@ test("uses the available quality groups in their current sorted order", () => {
   ]);
 });
 
-test("groups recently added tracks by month without duplicating a month", () => {
+test("groups recently added tracks into years with unique months", () => {
   const tracks = [
     track("oct1", "One", "Artist", "Album", { addedAtMs: new Date(2026, 9, 20, 12).getTime() }),
     track("oct2", "Two", "Artist", "Album", { addedAtMs: new Date(2026, 9, 1, 12).getTime() }),
-    track("sep", "Three", "Artist", "Album", { addedAtMs: new Date(2026, 8, 15, 12).getTime() })
+    track("sep", "Three", "Artist", "Album", { addedAtMs: new Date(2026, 8, 15, 12).getTime() }),
+    track("dec25", "Four", "Artist", "Album", { addedAtMs: new Date(2025, 11, 10, 12).getTime() })
   ];
   const entries = buildTrackIndex(tracks, "added", "desc", "en-US");
-  assert.deepEqual(entries.map((entry) => entry.trackId), ["oct1", "sep"]);
-  assert.equal(entries[0].label, "10/26");
-  assert.equal(entries[1].label, "09/26");
+  assert.deepEqual(entries.map((entry) => entry.label), ["2026", "2025"]);
+  assert.deepEqual(entries[0].children.map(({ label, trackId }) => ({ label, trackId })), [
+    { label: "10/26", trackId: "oct1" },
+    { label: "09/26", trackId: "sep" }
+  ]);
+  assert.deepEqual(entries[1].children.map(({ label, trackId }) => ({ label, trackId })), [
+    { label: "12/25", trackId: "dec25" }
+  ]);
 });

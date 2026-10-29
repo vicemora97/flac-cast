@@ -55,6 +55,11 @@ main { padding: 22px 86px 22px 44px; }
 .track-index-spread { justify-content: space-between; }
 .track-index-item { display: grid; flex: 0 0 22px; width: 62px; min-height: 22px; place-items: center; padding: 0 4px; border: 0; border-radius: 7px; color: #c9cec4; background: color-mix(in srgb, var(--panel) 90%, transparent); font-size: 11px; font-weight: 850; line-height: 1; text-shadow: 0 1px 4px rgba(0, 0, 0, .7); cursor: pointer; white-space: nowrap; }
 .track-index[data-kind="quality"] .track-index-item, .track-index[data-kind="added"] .track-index-item { font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.track-index-year { position: relative; padding-left: 16px; color: #eef1e9; font-size: 11px !important; }
+.track-index-year::before { position: absolute; left: 7px; content: "›"; color: var(--muted); font-size: 14px; transform: rotate(0); transition: transform .16s ease, color .16s ease; }
+.track-index-year.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
+.track-index-year.active::before { color: var(--accent); transform: rotate(90deg); }
+.track-index-month { width: 54px; margin-left: 8px; color: #b8beb3; }
 .track-index-item:hover:not(:disabled), .track-index-item:focus-visible { color: #11150d; background: var(--accent); outline: none; }
 .track-index-item:disabled { opacity: .22; cursor: default; }
 .library-toolbar { position: sticky; z-index: 18; top: 0; display: grid; grid-template-columns: auto minmax(200px, 390px) auto auto minmax(150px, 1fr); align-items: center; gap: 10px; margin: -10px -10px 8px; padding: 10px; border-radius: 0 0 16px 16px; background: rgba(16, 18, 16, .96); box-shadow: 0 12px 28px rgba(0, 0, 0, .16); backdrop-filter: blur(18px); transition: transform .22s cubic-bezier(.2, .8, .2, 1), opacity .18s ease; }
