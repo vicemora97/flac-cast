@@ -1,4 +1,4 @@
-import type { CastDevice, CastState, CastTrack, LibraryResult, Playlist, SyncedLyrics, Track } from "../shared/contracts.js";
+import type { ApplicationMenuCommand, CastDevice, CastState, CastTrack, LibraryResult, Playlist, SyncedLyrics, Track } from "../shared/contracts.js";
 import { buildAlbumGroups, type Album } from "./album-grouping.js";
 import { castPlaybackReachedEnd, castQueueCurrentIndex, distinctCastHistory, reconcileCastScheduledFuture, remoteTrackIdForAdoption } from "./cast-playback-state.js";
 import { normalizeCollectionGridSize, normalizeCollectionSortDirection, normalizeCollectionViewMode, sortCollectionItems, summarizeCollectionTracks, type CollectionGridSize, type CollectionSortDirection, type CollectionViewMode } from "./collection-view.js";
@@ -417,8 +417,14 @@ librarySearch.addEventListener("input", () => {
     renderLibraryLocation(currentLibraryLocation, 0);
   }
 });
-previousTrackButton.addEventListener("click", () => void playPrevious());
-nextTrackButton.addEventListener("click", () => void playNext());
+previousTrackButton.addEventListener("click", () => {
+  animateSkipButton(previousTrackButton);
+  void playPrevious();
+});
+nextTrackButton.addEventListener("click", () => {
+  animateSkipButton(nextTrackButton);
+  void playNext();
+});
 shuffleButton.addEventListener("click", toggleShuffle);
 repeatButton.addEventListener("click", toggleRepeat);
 player.addEventListener("ended", () => advanceAfterLocalTerminal("local-ended"));
@@ -449,10 +455,16 @@ localVolume.addEventListener("input", () => {
   updateRangeProgress(localVolume, player.volume, 1);
 });
 window.hires.onTaskbarPlaybackCommand((command) => {
-  if (command === "previous") void playPrevious();
-  else if (command === "next") void playNext();
+  if (command === "previous") {
+    animateSkipButton(previousTrackButton);
+    void playPrevious();
+  } else if (command === "next") {
+    animateSkipButton(nextTrackButton);
+    void playNext();
+  }
   else void togglePlayback("windows-media-control");
 });
+window.hires.onApplicationMenuCommand(handleApplicationMenuCommand);
 updateQueueButtons();
 updateRangeProgress(localVolume, 1, 1);
 castButton.addEventListener("click", () => {
@@ -2051,6 +2063,7 @@ function renderQueue(): void {
   const upcomingCount = manualQueue.length + scheduled.length;
   queueCount.textContent = String(manualQueue.length);
   queueCount.hidden = manualQueue.length === 0;
+  queuePanelButton.classList.toggle("has-manual-queue", manualQueue.length > 0);
   queuePanelButton.classList.toggle("active", !queuePanel.hidden);
   queuePanelButton.setAttribute("aria-expanded", String(!queuePanel.hidden));
   queueClear.disabled = manualQueue.length === 0;
@@ -3434,6 +3447,8 @@ function renderShuffleAndRepeatLabels(): void {
   shuffleButton.title = shuffleEnabled ? t("shuffleEnabled") : t("shuffle");
   shuffleButton.setAttribute("aria-label", shuffleEnabled ? t("shuffleEnabled") : t("enableShuffle"));
   repeatButton.classList.toggle("active", repeatMode !== "off");
+  repeatButton.classList.toggle("repeat-context", repeatMode === "context");
+  repeatButton.classList.toggle("repeat-track", repeatMode === "track");
   repeatButton.setAttribute("aria-pressed", String(repeatMode !== "off"));
   repeatModeLabel.hidden = repeatMode !== "track";
   repeatModeLabel.textContent = repeatMode === "track" ? "1" : "";
@@ -3679,7 +3694,63 @@ function createIcon(name: IconName, className = "control-icon"): SVGSVGElement {
 }
 
 function setButtonIcon(button: HTMLButtonElement, name: "play" | "pause"): void {
-  button.replaceChildren(createIcon(name));
+  let glyph = button.querySelector<HTMLElement>(".transport-toggle-glyph");
+  if (!glyph) {
+    glyph = document.createElement("span");
+    glyph.className = "transport-toggle-glyph";
+    glyph.append(
+      createIcon("play", "control-icon transport-state-icon transport-state-play"),
+      createIcon("pause", "control-icon transport-state-icon transport-state-pause")
+    );
+    button.replaceChildren(glyph);
+  }
+  button.classList.toggle("show-pause", name === "pause");
+  button.dataset.transportState = name;
+}
+
+function animateSkipButton(button: HTMLButtonElement): void {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  button.classList.remove("skip-animating");
+  void button.offsetWidth;
+  button.classList.add("skip-animating");
+  window.setTimeout(() => button.classList.remove("skip-animating"), 700);
+}
+
+function handleApplicationMenuCommand(command: ApplicationMenuCommand): void {
+  switch (command) {
+    case "add-library": void addLibrary(); break;
+    case "refresh-library": void refreshLibraryManually(); break;
+    case "toggle-playback": void togglePlayback("application-menu"); break;
+    case "previous-track":
+      animateSkipButton(previousTrackButton);
+      void playPrevious();
+      break;
+    case "next-track":
+      animateSkipButton(nextTrackButton);
+      void playNext();
+      break;
+    case "toggle-shuffle": toggleShuffle(); break;
+    case "cycle-repeat": toggleRepeat(); break;
+    case "view-tracks": openLibraryView("tracks"); break;
+    case "view-albums": openLibraryView("albums"); break;
+    case "view-artists": openLibraryView("artists"); break;
+    case "view-playlists": openLibraryView("playlists"); break;
+    case "view-about": openLibraryView("about"); break;
+    case "show-libraries":
+      castPanel.hidden = true;
+      setQueuePanelOpen(false);
+      setLyricsPanelOpen(false);
+      libraryPanel.hidden = false;
+      break;
+    case "show-player-colors":
+      document.querySelector<HTMLButtonElement>("#player-colors")?.click();
+      break;
+    case "display-auto": applyDisplayMode("auto"); break;
+    case "display-sdr": applyDisplayMode("sdr"); break;
+    case "display-hdr": applyDisplayMode("hdr"); break;
+    case "language-en": changeLanguage("en"); break;
+    case "language-es": changeLanguage("es"); break;
+  }
 }
 
 function initializeUiScale(): void {

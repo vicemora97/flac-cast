@@ -105,6 +105,27 @@ export type MediaAccess = {
 
 export type PlaybackCommand = "previous" | "toggle" | "next";
 
+export type ApplicationMenuCommand =
+  | "add-library"
+  | "refresh-library"
+  | "toggle-playback"
+  | "previous-track"
+  | "next-track"
+  | "toggle-shuffle"
+  | "cycle-repeat"
+  | "view-tracks"
+  | "view-albums"
+  | "view-artists"
+  | "view-playlists"
+  | "view-about"
+  | "show-libraries"
+  | "show-player-colors"
+  | "display-auto"
+  | "display-sdr"
+  | "display-hdr"
+  | "language-en"
+  | "language-es";
+
 export type TaskbarPlaybackState = {
   hasTrack: boolean;
   isPlaying: boolean;
@@ -172,6 +193,7 @@ export type HiresApi = {
   getLyrics(track: LyricsTrack): Promise<LyricsLookupResult>;
   setTaskbarPlaybackState(state: TaskbarPlaybackState): void;
   onTaskbarPlaybackCommand(listener: (command: PlaybackCommand) => void): () => void;
+  onApplicationMenuCommand(listener: (command: ApplicationMenuCommand) => void): () => void;
   getPlaylists(): Promise<Playlist[]>;
   createPlaylist(name: string): Promise<Playlist[]>;
   updatePlaylist(id: string, changes: { name?: string; artworkDataUrl?: string | null }): Promise<Playlist[]>;

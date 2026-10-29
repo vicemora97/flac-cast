@@ -18,7 +18,7 @@ import { LosslessTranscoder } from "./lossless-transcoder.js";
 import { LyricsService } from "./lyrics.js";
 import { AudioEnvelopeService } from "./audio-envelope.js";
 import { PreferencesStore } from "./preferences.js";
-import type { CastDeliveryMode, CastQueueRequest, CastTrack, LibraryResult, PlaybackCommand, TaskbarPlaybackState } from "../shared/contracts.js";
+import type { ApplicationMenuCommand, CastDeliveryMode, CastQueueRequest, CastTrack, LibraryResult, PlaybackCommand, TaskbarPlaybackState } from "../shared/contracts.js";
 
 if (squirrelStartup) app.quit();
 app.setName("Flac Cast");
@@ -176,7 +176,7 @@ async function createWindow(): Promise<void> {
     minHeight: 520,
     title: "Flac Cast",
     icon: join(app.getAppPath(), "assets", "icon.png"),
-    autoHideMenuBar: true,
+    autoHideMenuBar: false,
     backgroundColor: "#101210",
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
@@ -449,6 +449,7 @@ ipcMain.handle("lyrics:open-contribution", async (): Promise<boolean> => {
 
 ipcMain.handle("app:set-language", (_event, language: "en" | "es"): "en" | "es" => {
   appLanguage = language === "es" ? "es" : "en";
+  installApplicationMenu();
   for (const window of BrowserWindow.getAllWindows()) {
     updateTrayMenu(window);
     taskbarStateCache.delete(window.id);
@@ -685,7 +686,7 @@ app.on("second-instance", () => {
 });
 
 if (hasSingleInstanceLock) app.whenReady().then(async () => {
-  Menu.setApplicationMenu(null);
+  installApplicationMenu();
   registerMediaShortcuts();
   preferences = new PreferencesStore(app.getPath("userData"));
   await preferences.load();
@@ -735,6 +736,90 @@ function registerMediaShortcuts(): void {
   if (!mediaShortcutsRegistered) {
     console.warn("Windows no entregó todas las teclas multimedia a Flac Cast; otra aplicación puede tenerlas registradas.");
   }
+}
+
+function sendApplicationMenuCommand(command: ApplicationMenuCommand): void {
+  const window = BrowserWindow.getFocusedWindow()
+    ?? BrowserWindow.getAllWindows().find((candidate) => !candidate.isDestroyed());
+  if (!window || window.isDestroyed()) return;
+  if (!window.isVisible()) window.show();
+  if (window.isMinimized()) window.restore();
+  window.focus();
+  window.webContents.send("app:menu-command", command);
+}
+
+function installApplicationMenu(): void {
+  const command = (value: ApplicationMenuCommand) => () => sendApplicationMenuCommand(value);
+  const template: Electron.MenuItemConstructorOptions[] = [
+    {
+      label: nativeText("menuFile"),
+      submenu: [
+        { label: nativeText("menuAddLibrary"), accelerator: "CmdOrCtrl+Shift+O", click: command("add-library") },
+        { label: nativeText("menuRefreshLibrary"), accelerator: "F5", click: command("refresh-library") },
+        { type: "separator" },
+        {
+          label: nativeText("quit"),
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          }
+        }
+      ]
+    },
+    {
+      label: nativeText("menuPlayback"),
+      submenu: [
+        { label: nativeText("menuPlayPause"), accelerator: "CmdOrCtrl+Space", click: command("toggle-playback") },
+        { label: nativeText("previousTrack"), accelerator: "CmdOrCtrl+Left", click: command("previous-track") },
+        { label: nativeText("nextTrack"), accelerator: "CmdOrCtrl+Right", click: command("next-track") },
+        { type: "separator" },
+        { label: nativeText("menuShuffle"), click: command("toggle-shuffle") },
+        { label: nativeText("menuRepeat"), click: command("cycle-repeat") }
+      ]
+    },
+    {
+      label: nativeText("menuView"),
+      submenu: [
+        { label: nativeText("menuTracks"), accelerator: "CmdOrCtrl+1", click: command("view-tracks") },
+        { label: nativeText("menuAlbums"), accelerator: "CmdOrCtrl+2", click: command("view-albums") },
+        { label: nativeText("menuArtists"), accelerator: "CmdOrCtrl+3", click: command("view-artists") },
+        { label: nativeText("menuPlaylists"), accelerator: "CmdOrCtrl+4", click: command("view-playlists") },
+        { label: nativeText("menuAbout"), click: command("view-about") },
+        { type: "separator" },
+        { role: "togglefullscreen", label: nativeText("menuFullscreen") }
+      ]
+    },
+    {
+      label: nativeText("menuOptions"),
+      submenu: [
+        { label: nativeText("menuLibraries"), click: command("show-libraries") },
+        { label: nativeText("menuPlayerColors"), click: command("show-player-colors") },
+        {
+          label: nativeText("menuDisplay"),
+          submenu: [
+            { label: nativeText("menuDisplayAuto"), click: command("display-auto") },
+            { label: nativeText("menuDisplaySdr"), click: command("display-sdr") },
+            { label: nativeText("menuDisplayHdr"), click: command("display-hdr") }
+          ]
+        },
+        {
+          label: nativeText("menuLanguage"),
+          submenu: [
+            { label: "English", click: command("language-en") },
+            { label: "Español", click: command("language-es") }
+          ]
+        }
+      ]
+    },
+    {
+      label: nativeText("menuHelp"),
+      submenu: [
+        { label: nativeText("menuAboutFlacCast"), click: command("view-about") },
+        { label: nativeText("menuRepository"), click: () => void shell.openExternal("https://github.com/vicemora97/flac-cast") }
+      ]
+    }
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 async function getLibraryResult(): Promise<LibraryResult> {
@@ -953,7 +1038,11 @@ function updateTrayMenu(window: BrowserWindow): void {
 type NativeTextKey = "selectMusicFolder" | "deleteMusicFile" | "moveTrackToTrash" | "thisTrack" | "deleteOriginalDetail"
   | "cancel" | "moveToTrash" | "trashUnavailable" | "locationNoTrash" | "nasPermanentDetail" | "deletePermanently"
   | "selectPlaylistArtwork" | "images" | "previousTrack" | "nextTrack" | "pause" | "play" | "openFlacCast" | "quit"
-  | "uninstallFlacCast" | "confirmUninstall" | "uninstallDetail" | "uninstall";
+  | "uninstallFlacCast" | "confirmUninstall" | "uninstallDetail" | "uninstall"
+  | "menuFile" | "menuAddLibrary" | "menuRefreshLibrary" | "menuPlayback" | "menuPlayPause" | "menuShuffle" | "menuRepeat"
+  | "menuView" | "menuTracks" | "menuAlbums" | "menuArtists" | "menuPlaylists" | "menuAbout" | "menuFullscreen"
+  | "menuOptions" | "menuLibraries" | "menuPlayerColors" | "menuDisplay" | "menuDisplayAuto" | "menuDisplaySdr" | "menuDisplayHdr"
+  | "menuLanguage" | "menuHelp" | "menuAboutFlacCast" | "menuRepository";
 
 function nativeText(key: NativeTextKey, variables: Record<string, string> = {}): string {
   const english: Record<NativeTextKey, string> = {
@@ -965,7 +1054,13 @@ function nativeText(key: NativeTextKey, variables: Record<string, string> = {}):
     deletePermanently: "Delete permanently", selectPlaylistArtwork: "Select playlist artwork", images: "Images",
     previousTrack: "Previous track", nextTrack: "Next track", pause: "Pause", play: "Play", openFlacCast: "Open Flac Cast", quit: "Quit",
     uninstallFlacCast: "Uninstall Flac Cast", confirmUninstall: "Uninstall Flac Cast from this PC?",
-    uninstallDetail: "Playback will stop and Windows will remove the application. Your music files will not be modified.", uninstall: "Uninstall"
+    uninstallDetail: "Playback will stop and Windows will remove the application. Your music files will not be modified.", uninstall: "Uninstall",
+    menuFile: "File", menuAddLibrary: "Add music folder…", menuRefreshLibrary: "Refresh library", menuPlayback: "Playback",
+    menuPlayPause: "Play / Pause", menuShuffle: "Toggle shuffle", menuRepeat: "Change repeat mode", menuView: "View",
+    menuTracks: "Tracks", menuAlbums: "Albums", menuArtists: "Artists", menuPlaylists: "Playlists", menuAbout: "About",
+    menuFullscreen: "Full screen", menuOptions: "Options", menuLibraries: "Music libraries", menuPlayerColors: "Player colors…",
+    menuDisplay: "Display mode", menuDisplayAuto: "Automatic", menuDisplaySdr: "SDR", menuDisplayHdr: "HDR",
+    menuLanguage: "Language", menuHelp: "Help", menuAboutFlacCast: "About Flac Cast", menuRepository: "GitHub repository"
   };
   const spanish: Record<NativeTextKey, string> = {
     selectMusicFolder: "Selecciona tu carpeta de música", deleteMusicFile: "Eliminar archivo de música", moveTrackToTrash: "¿Mover “{title}” a la Papelera?",
@@ -976,7 +1071,13 @@ function nativeText(key: NativeTextKey, variables: Record<string, string> = {}):
     deletePermanently: "Eliminar permanentemente", selectPlaylistArtwork: "Selecciona una portada para la playlist", images: "Imágenes",
     previousTrack: "Canción anterior", nextTrack: "Canción siguiente", pause: "Pausar", play: "Reproducir", openFlacCast: "Abrir Flac Cast", quit: "Salir",
     uninstallFlacCast: "Desinstalar Flac Cast", confirmUninstall: "¿Desinstalar Flac Cast de este PC?",
-    uninstallDetail: "La reproducción se detendrá y Windows eliminará la aplicación. Tus archivos de música no serán modificados.", uninstall: "Desinstalar"
+    uninstallDetail: "La reproducción se detendrá y Windows eliminará la aplicación. Tus archivos de música no serán modificados.", uninstall: "Desinstalar",
+    menuFile: "Archivo", menuAddLibrary: "Agregar carpeta de música…", menuRefreshLibrary: "Actualizar biblioteca", menuPlayback: "Reproducción",
+    menuPlayPause: "Reproducir / Pausar", menuShuffle: "Alternar aleatorio", menuRepeat: "Cambiar modo de repetición", menuView: "Ver",
+    menuTracks: "Canciones", menuAlbums: "Álbumes", menuArtists: "Artistas", menuPlaylists: "Playlists", menuAbout: "Acerca de",
+    menuFullscreen: "Pantalla completa", menuOptions: "Opciones", menuLibraries: "Bibliotecas de música", menuPlayerColors: "Colores del reproductor…",
+    menuDisplay: "Modo de pantalla", menuDisplayAuto: "Automático", menuDisplaySdr: "SDR", menuDisplayHdr: "HDR",
+    menuLanguage: "Idioma", menuHelp: "Ayuda", menuAboutFlacCast: "Acerca de Flac Cast", menuRepository: "Repositorio de GitHub"
   };
   return Object.entries(variables).reduce(
     (text, [name, value]) => text.replaceAll(`{${name}}`, value),
