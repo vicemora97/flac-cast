@@ -6,6 +6,7 @@ import { getLanguage, normalizeLanguage, setLanguage, t, type AppLanguage } from
 import { localMediaErrorReachedEffectiveEnd } from "./local-playback-state.js";
 import type { SearchTrackRecord, SearchWorkerRequest, SearchWorkerResponse } from "./search-types.js";
 import { PlayerColors } from "./player-colors.js";
+import { buildTrackIndex } from "./track-index.js";
 
 type Artist = {
   name: string;
@@ -66,6 +67,7 @@ const collectionSizeSelect = document.querySelector<HTMLSelectElement>("#collect
 const libraryActivity = document.querySelector<HTMLElement>("#library-activity")!;
 const refreshLibraryButton = document.querySelector<HTMLButtonElement>("#refresh-library")!;
 const trackList = document.querySelector<HTMLElement>("#tracks")!;
+const trackIndex = document.querySelector<HTMLElement>("#track-index")!;
 const player = document.querySelector<HTMLAudioElement>("#player")!;
 const localPlayer = document.querySelector<HTMLElement>("#local-player")!;
 const localToggle = document.querySelector<HTMLButtonElement>("#local-toggle")!;
@@ -613,6 +615,7 @@ document.addEventListener("keydown", (event) => {
 });
 window.addEventListener("resize", () => {
   positionActiveTabIndicator();
+  positionTrackIndex();
   scheduleNowPlayingMarquees();
 });
 window.addEventListener("scroll", handleWindowScroll, { passive: true });
@@ -958,6 +961,7 @@ function updateSearchNavigation(query: string): void {
 
 function showSearchResults(delay = SEARCH_DEBOUNCE_MS): void {
   if (!searchQuery) return;
+  hideTrackIndex();
   const requestId = ++searchRequestId;
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
   if (searchWorkerFailed || !searchWorker) {
@@ -1012,6 +1016,7 @@ function renderFallbackSearchResults(): void {
 }
 
 function renderSearchMatches(matches: Track[], total: number): void {
+  hideTrackIndex();
   trackList.className = "tracks search-results";
   trackList.replaceChildren();
   if (matches.length === 0) {
@@ -1446,15 +1451,60 @@ function showTracks(): void {
   setActiveTab("tracks");
   trackList.className = "tracks";
   trackList.replaceChildren();
+  hideTrackIndex();
   if (libraryTracks.length === 0) {
     trackList.replaceChildren(createTextElement("div", "empty", t("noFlacFiles")));
     return;
   }
 
   const sortedTracks = sortTracks(libraryTracks, trackSort, trackSortDirection);
+  const rowsByTrackId = new Map<string, HTMLElement>();
   sortedTracks.forEach((track) => {
-    trackList.append(createTrackRow(track, sortedTracks));
+    const row = createTrackRow(track, sortedTracks);
+    rowsByTrackId.set(track.id, row);
+    trackList.append(row);
   });
+  renderTrackIndex(sortedTracks, rowsByTrackId);
+}
+
+function renderTrackIndex(tracks: Track[], rowsByTrackId: Map<string, HTMLElement>): void {
+  trackIndex.replaceChildren();
+  const entries = buildTrackIndex(tracks, trackSort, trackSortDirection, getLanguage());
+  for (const entry of entries) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "track-index-item";
+    button.textContent = entry.label;
+    button.disabled = !entry.trackId;
+    const label = t("jumpToTrackGroup", { group: entry.label });
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    if (entry.trackId) {
+      button.addEventListener("click", () => {
+        rowsByTrackId.get(entry.trackId!)?.scrollIntoView({
+          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+          block: "start"
+        });
+      });
+    }
+    trackIndex.append(button);
+  }
+  trackIndex.hidden = entries.length === 0;
+  requestAnimationFrame(positionTrackIndex);
+}
+
+function hideTrackIndex(): void {
+  trackIndex.hidden = true;
+  trackIndex.replaceChildren();
+}
+
+function positionTrackIndex(): void {
+  if (trackIndex.hidden) return;
+  const listTop = trackList.getBoundingClientRect().top;
+  const toolbarBottom = libraryToolbar.classList.contains("scroll-hidden")
+    ? 8
+    : libraryToolbar.getBoundingClientRect().bottom + 8;
+  trackIndex.style.top = `${Math.round(Math.max(8, listTop, toolbarBottom))}px`;
 }
 
 function showAlbums(): void {
@@ -3068,6 +3118,7 @@ function handleWindowScroll(): void {
   if (toolbarScrollFrame !== undefined) return;
   toolbarScrollFrame = requestAnimationFrame(() => {
     toolbarScrollFrame = undefined;
+    positionTrackIndex();
     const nextY = Math.max(0, window.scrollY);
     const delta = nextY - toolbarScrollY;
     toolbarScrollY = nextY;
@@ -3100,6 +3151,7 @@ function handleWindowScroll(): void {
 
 function showLibraryToolbar(): void {
   libraryToolbar.classList.remove("scroll-hidden");
+  requestAnimationFrame(positionTrackIndex);
 }
 
 function getPlaybackTime(): number {
@@ -3154,6 +3206,7 @@ function setActiveTab(tab: LibraryView): void {
   trackSortControl.hidden = tab !== "tracks";
   trackOrderControl.hidden = tab !== "tracks";
   collectionViewControls.hidden = !collectionActive;
+  if (tab !== "tracks") hideTrackIndex();
   syncCollectionViewControls();
   positionActiveTabIndicator();
   if (changed) requestAnimationFrame(() => window.scrollTo({ top: viewScrollPositions[tab] ?? 0 }));

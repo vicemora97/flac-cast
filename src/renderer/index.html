@@ -142,6 +142,7 @@
       <section id="tracks" class="tracks">
         <div class="empty" data-i18n="selectFlacFolder">Select a folder containing supported audio files to get started.</div>
       </section>
+      <nav id="track-index" class="track-index" data-i18n-aria="trackIndex" aria-label="Track index" hidden></nav>
     </main>
 
     <aside id="library-panel" class="library-panel" hidden>
@@ -286,7 +287,10 @@
           </div>
         </div>
         <button id="next-track" class="queue-button skip-button skip-next" data-i18n-aria="nextTrack" data-i18n-title="next" aria-label="Next track" title="Next"><svg class="control-icon skip-icon" viewBox="0 0 24 24" aria-hidden="true"><path class="skip-arrow" d="m5 4 10 8-10 8Z" /><path class="skip-barrier" d="M19 5v14" /></svg></button>
-        <button id="shuffle-button" class="queue-button" data-i18n-aria="enableShuffle" data-i18n-title="shuffle" aria-label="Enable shuffle" title="Shuffle"><svg class="control-icon shuffle-icon" viewBox="0 0 24 24" aria-hidden="true"><path class="shuffle-lane shuffle-lane-top" d="M3 7h15m0-3 3 3-3 3" /><path class="shuffle-lane shuffle-lane-bottom" d="M3 17h15m0-3 3 3-3 3" /></svg></button>
+        <button id="shuffle-button" class="queue-button" data-i18n-aria="enableShuffle" data-i18n-title="shuffle" aria-label="Enable shuffle" title="Shuffle">
+          <svg class="control-icon shuffle-static-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h2.5c5 0 6.5 10 12.5 10h3m-3-3 3 3-3 3" /><path d="M3 17h2.5C10.5 17 12 7 18 7h3m-3-3 3 3-3 3" /></svg>
+          <span class="shuffle-motion-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7h2.5c5 0 6.5 10 12.5 10H21" /><path d="M3 17h2.5C10.5 17 12 7 18 7h3" /></svg><i class="shuffle-traveler shuffle-traveler-top"></i><i class="shuffle-traveler shuffle-traveler-bottom"></i></span>
+        </button>
         <button id="repeat-button" class="queue-button repeat-button" data-i18n-aria="enableContextRepeat" data-i18n-title="repeat" aria-label="Repeat the current list" title="Repeat">
           <svg class="control-icon repeat-static-icon" aria-hidden="true"><use href="#icon-repeat" /></svg>
           <span class="repeat-motion-icon" aria-hidden="true">
