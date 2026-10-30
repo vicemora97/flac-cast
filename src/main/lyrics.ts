@@ -7,6 +7,10 @@ const FOUND_TTL = 180 * 24 * 60 * 60 * 1000;
 const MISSING_TTL = 24 * 60 * 60 * 1000;
 const INSTRUMENTAL_TTL = 30 * 24 * 60 * 60 * 1000;
 const REQUEST_SPACING = 350;
+const REQUEST_TIMEOUT = 12_000;
+const MAXIMUM_REQUEST_ATTEMPTS = 4;
+const MAXIMUM_RETRY_DELAY = 8_000;
+const TRANSIENT_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 const MINIMUM_CANDIDATE_SCORE = 140;
 
 type FoundEntry = { status: "found"; fetchedAt: number; lyrics: SyncedLyrics };
@@ -135,19 +139,36 @@ export class LyricsService {
   }
 
   private async request(url: URL): Promise<Response> {
-    const waitUntil = Math.max(this.blockedUntil, this.lastRequestAt + REQUEST_SPACING);
-    if (waitUntil > Date.now()) await wait(waitUntil - Date.now());
-    this.lastRequestAt = Date.now();
-    const response = await fetch(url, {
-      headers: { "User-Agent": this.userAgent, Accept: "application/json" },
-      signal: AbortSignal.timeout(12_000)
-    });
-    if (response.status === 429) {
-      const retrySeconds = Math.max(1, Number(response.headers.get("retry-after")) || 30);
-      this.blockedUntil = Date.now() + retrySeconds * 1000;
-      throw new Error(`LRCLIB limitó temporalmente las consultas. Reintenta en ${retrySeconds} segundos.`);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAXIMUM_REQUEST_ATTEMPTS; attempt += 1) {
+      const waitUntil = Math.max(this.blockedUntil, this.lastRequestAt + REQUEST_SPACING);
+      if (waitUntil > Date.now()) await wait(waitUntil - Date.now());
+      this.lastRequestAt = Date.now();
+
+      try {
+        const response = await fetch(url, {
+          headers: { "User-Agent": this.userAgent, Accept: "application/json" },
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT)
+        });
+        if (!TRANSIENT_HTTP_STATUSES.has(response.status)) return response;
+
+        const retryDelay = retryDelayMilliseconds(response.headers.get("retry-after"), attempt);
+        this.blockedUntil = Math.max(this.blockedUntil, Date.now() + retryDelay);
+        await response.body?.cancel();
+        if (attempt === MAXIMUM_REQUEST_ATTEMPTS - 1) {
+          if (response.status === 429) {
+            throw new Error("LRCLIB limitó temporalmente las consultas. Reintenta en unos segundos.");
+          }
+          throw new Error(`LRCLIB no estuvo disponible después de ${MAXIMUM_REQUEST_ATTEMPTS} intentos (HTTP ${response.status}).`);
+        }
+      } catch (error) {
+        lastError = error;
+        if (!isRetryableRequestError(error) || attempt === MAXIMUM_REQUEST_ATTEMPTS - 1) throw error;
+        const retryDelay = retryDelayMilliseconds(undefined, attempt);
+        this.blockedUntil = Math.max(this.blockedUntil, Date.now() + retryDelay);
+      }
     }
-    return response;
+    throw lastError instanceof Error ? lastError : new Error("No se pudo consultar LRCLIB.");
   }
 
   private async getCached(key: string): Promise<LyricsLookupResult | "expired"> {
@@ -301,4 +322,19 @@ function parseLrc(source: string): LyricsLine[] {
 
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function retryDelayMilliseconds(retryAfter: string | null | undefined, attempt: number): number {
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(MAXIMUM_RETRY_DELAY, seconds * 1000);
+    const date = Date.parse(retryAfter);
+    if (Number.isFinite(date)) return Math.min(MAXIMUM_RETRY_DELAY, Math.max(0, date - Date.now()));
+  }
+  return Math.min(MAXIMUM_RETRY_DELAY, 750 * (2 ** attempt));
+}
+
+function isRetryableRequestError(error: unknown): boolean {
+  return error instanceof TypeError
+    || (error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError"));
 }
