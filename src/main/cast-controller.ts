@@ -243,7 +243,9 @@ export class CastController {
       }
     }
 
-    if (await this.tryDirectCandidates(track, directUrl, directTypes, metadata, directMode, startTime, "initial")) {
+    // An AIFF profile this receiver already rejected goes straight to the PCM fallback.
+    const pcmOnly = isAiff(track) && this.learnedDelivery(track) === "wav";
+    if (!pcmOnly && await this.tryDirectCandidates(track, directUrl, directTypes, metadata, directMode, startTime, "initial")) {
       this.rememberDelivery(track, "original");
       return this.getState();
     }
@@ -251,7 +253,7 @@ export class CastController {
     // A stale Default Media Receiver session can answer with a media error even
     // when the exact same file is valid after reconnecting. Recover once and
     // retry the original URL (with a cache-busting query) before transcoding.
-    if (allowSessionRecovery && await this.recoverCurrentDevice(`direct playback failed for ${track.id}`, recoveryDeviceId)) {
+    if (!pcmOnly && allowSessionRecovery && await this.recoverCurrentDevice(`direct playback failed for ${track.id}`, recoveryDeviceId)) {
       // Reconnecting replaces the receiver state. Restore the track identity
       // before the retry so compact MEDIA_STATUS frames (including a later
       // anonymous FINISHED) still belong to the active track.
@@ -326,7 +328,12 @@ export class CastController {
       trackIds: tracks.map((track) => track.id),
       queueAllowed: this.queueAllowed
     });
-    if (!this.queueAllowed) return this.castTrack(current, request.startTimeSeconds ?? 0);
+    // A receiver that cannot decode a queued AIFF skips it and plays the next
+    // item before the skip can be noticed. Until this receiver has played this
+    // AIFF profile as is, cast AIFF on its own, where a rejection is silent.
+    if (!this.queueAllowed || (isAiff(current) && this.learnedDelivery(current) !== "original")) {
+      return this.castTrack(current, request.startTimeSeconds ?? 0);
+    }
     if (!this.player || !this.state.connected) throw new Error("Primero selecciona un dispositivo Chromecast");
     if (!current.castUrl) throw new Error("No hay una dirección de red local disponible para esta pista");
     const recoveryDeviceId = this.state.deviceId;
@@ -350,7 +357,8 @@ export class CastController {
       }
     }
 
-    if (await this.tryQueueLoad(tracks, currentIndex, contentId, contentType, deliveryMode, request, startTime)) {
+    const loaded = await this.tryQueueLoad(tracks, currentIndex, contentId, contentType, deliveryMode, request, startTime);
+    if (loaded === true) {
       this.rememberDelivery(current, "original");
       return this.getState();
     }
@@ -359,10 +367,13 @@ export class CastController {
     // Rebuild that session once and retry the exact queue before degrading to
     // single-item playback. The retry token prevents a stale media response
     // from being reused while leaving every later queue item unchanged.
-    if (await this.recoverCurrentDevice(`queue playback failed for ${current.id}`, recoveryDeviceId)) {
+    // A skipped track was rejected for its media, not for the session, so a
+    // retry would skip it again: go straight to single-item playback, whose
+    // compatible and WAV fallbacks can play it.
+    if (loaded !== "skipped" && await this.recoverCurrentDevice(`queue playback failed for ${current.id}`, recoveryDeviceId)) {
       this.primeTrackState(current, startTime, deliveryMode);
       const retryContentId = appendRetryToken(contentId);
-      if (await this.tryQueueLoad(tracks, currentIndex, retryContentId, contentType, deliveryMode, request, startTime)) {
+      if (await this.tryQueueLoad(tracks, currentIndex, retryContentId, contentType, deliveryMode, request, startTime) === true) {
         this.rememberDelivery(current, "original");
         return this.getState();
       }
@@ -371,7 +382,9 @@ export class CastController {
     // QUEUE_LOAD is optional compatibility surface. If the receiver rejects it,
     // switch to the proven single-item pipeline only after the bounded recovery
     // attempt. This prevents both false capability negatives and retry loops.
-    console.warn("[cast] queueLoad failed after session recovery; switching this connection to single-item playback");
+    console.warn(loaded === "skipped"
+      ? `[cast] receiver skipped queued track ${current.id}; switching this connection to single-item playback`
+      : "[cast] queueLoad failed after session recovery; switching this connection to single-item playback");
     this.queueAllowed = false;
     const restored = await this.castTrack(current, startTime, false);
     this.state = { ...restored, queueActive: false };
@@ -1078,7 +1091,7 @@ export class CastController {
     deliveryMode: NonNullable<CastState["deliveryMode"]>,
     request: CastQueueRequest,
     startTime: number
-  ): Promise<boolean> {
+  ): Promise<boolean | "skipped"> {
     const player = this.player;
     if (!player) return false;
     const items: Array<Record<string, unknown>> = [];
@@ -1139,6 +1152,14 @@ export class CastController {
       const playing = status.playerState === "PLAYING" || await this.waitForPlaybackOutcome(player, 4_000);
       const stable = playing && await this.confirmPlaybackStability(player, 1_200);
       if (!stable || this.player !== player) return false;
+      // A receiver that cannot play the requested item (AIFF on the Default
+      // Media Receiver, for example) reports IDLE/ERROR for it, moves on to the
+      // next item it can play, and only then acknowledges the queue as PLAYING.
+      const requestedTrackId = tracks[currentIndex]?.id;
+      if (requestedTrackId && this.state.currentTrackId !== requestedTrackId) {
+        this.reportDiagnostic("cast-queue-skipped", { ...loadDiagnostic, playingTrackId: this.state.currentTrackId });
+        return "skipped";
+      }
       this.lastLoadedContent = { contentId: currentContentId, contentType: currentContentType };
       this.state = { ...this.state, queueActive: true };
       if (this.state.customReceiver && this.state.shuffle !== request.shuffle) {
@@ -1250,13 +1271,19 @@ export class CastController {
 
   private rememberDelivery(track: CastTrack, delivery: PreferredCastDelivery): void {
     const deviceId = this.state.deviceId;
-    if (!deviceId || !isFlac(track)) return;
+    if (!deviceId || !(isFlac(track) || isAiff(track))) return;
     let profile = this.receiverProfiles.get(deviceId);
     if (!profile) {
       profile = new Map();
       this.receiverProfiles.set(deviceId, profile);
     }
     profile.set(deliveryProfileKey(track), delivery);
+  }
+
+  /** What this receiver needed for the track's profile before, or undefined when it is untried. */
+  private learnedDelivery(track: CastTrack): PreferredCastDelivery | undefined {
+    const deviceId = this.state.deviceId;
+    return deviceId ? this.receiverProfiles.get(deviceId)?.get(deliveryProfileKey(track)) : undefined;
   }
 
   private waitForPlaybackOutcome(player: DefaultMediaReceiver, milliseconds: number): Promise<boolean> {
@@ -1319,6 +1346,11 @@ function isPositiveInteger(value: number | undefined): value is number {
 
 function isFlac(track: CastTrack): boolean {
   return track.fileExtension?.toLowerCase() === ".flac" || track.contentType?.toLowerCase().includes("flac") === true;
+}
+
+function isAiff(track: CastTrack): boolean {
+  const extension = track.fileExtension?.toLowerCase();
+  return extension === ".aif" || extension === ".aiff" || track.contentType?.toLowerCase() === "audio/aiff";
 }
 
 function compatibleSampleRate(sampleRate: number | undefined): number {

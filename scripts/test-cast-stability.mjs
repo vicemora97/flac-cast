@@ -198,6 +198,114 @@ test("queue playback recovery restores the active track identity before retrying
   assert.equal(result.duration, 120);
 });
 
+function queueReceiver(playingTrackId) {
+  const { controller } = receiver();
+  const loads = [];
+  controller.player = {
+    queueLoad(items, options, callback) {
+      loads.push(items.map((entry) => entry.media.customData.trackId));
+      callback(null, { playerState: "PLAYING", currentItemId: 2, media: { customData: { trackId: playingTrackId } } });
+    },
+    on() {},
+    removeListener() {}
+  };
+  controller.state = { connected: true, deviceId: "speaker", playerState: "IDLE" };
+  controller.queueAllowed = true;
+  controller.rememberDelivery = () => {};
+  return { controller, loads };
+}
+
+test("a queue the receiver acknowledges on another track falls back to single-item playback without a retry", async () => {
+  const { controller, loads } = queueReceiver("b");
+  let recovered = false;
+  controller.recoverCurrentDevice = async () => { recovered = true; return true; };
+  const single = [];
+  controller.castTrack = async (entry, startTime, allowSessionRecovery) => {
+    single.push({ id: entry.id, allowSessionRecovery });
+    return { ...controller.state, currentTrackId: entry.id, playerState: "PLAYING" };
+  };
+
+  const result = await controller.castQueue(request);
+  assert.deepEqual(loads, [["a", "b"]]);
+  assert.equal(recovered, false);
+  assert.deepEqual(single, [{ id: "a", allowSessionRecovery: false }]);
+  assert.equal(controller.queueAllowed, false);
+  assert.equal(result.currentTrackId, "a");
+  assert.equal(result.queueActive, false);
+});
+
+test("a queue the receiver acknowledges on the requested track stays a queue", async () => {
+  const { controller, loads } = queueReceiver("a");
+  controller.castTrack = async () => assert.fail("single-item playback must not be used");
+
+  const result = await controller.castQueue(request);
+  assert.equal(loads.length, 1);
+  assert.equal(controller.queueAllowed, true);
+  assert.equal(result.currentTrackId, "a");
+  assert.equal(result.queueActive, true);
+});
+
+const aiff = (id) => ({ ...track(id), castUrl: `http://localhost/${id}.aiff`, fileExtension: ".aiff",
+  contentType: "audio/aiff", format: "AIFF" });
+
+function aiffQueueReceiver(learned) {
+  const queued = queueReceiver("a");
+  queued.controller.receiverProfiles = new Map();
+  if (learned) queued.controller.receiverProfiles.set("speaker", new Map([[".aiff:0:0", learned]]));
+  queued.single = [];
+  queued.controller.castTrack = async (entry) => {
+    queued.single.push(entry.id);
+    return { ...queued.controller.state, currentTrackId: entry.id, playerState: "PLAYING" };
+  };
+  return queued;
+}
+
+test("an untried AIFF is cast on its own, where a rejection cannot play another track", async () => {
+  const { controller, loads, single } = aiffQueueReceiver();
+  await controller.castQueue({ ...request, tracks: [aiff("a"), track("b")] });
+  assert.deepEqual(loads, []);
+  assert.deepEqual(single, ["a"]);
+  assert.equal(controller.queueAllowed, true);
+});
+
+test("an AIFF profile the receiver played as is stays in the queue", async () => {
+  const { controller, loads, single } = aiffQueueReceiver("original");
+  await controller.castQueue({ ...request, tracks: [aiff("a"), track("b")] });
+  assert.equal(loads.length, 1);
+  assert.deepEqual(single, []);
+});
+
+function aiffTrackReceiver(directPlays) {
+  const { controller } = receiver();
+  controller.state = { connected: true, deviceId: "speaker", playerState: "IDLE" };
+  controller.receiverProfiles = new Map();
+  controller.recoverCurrentDevice = async () => false;
+  controller.createLosslessFallback = async () => "http://localhost/a.wav";
+  const attempts = [];
+  controller.tryDirectCandidates = async (_track, _url, types) => { attempts.push(types[0]); return directPlays; };
+  controller.tryLoad = async (_url, contentType) => { attempts.push(contentType); return true; };
+  return { controller, attempts };
+}
+
+test("a receiver that rejects AIFF gets WAV, and that profile then skips the direct attempt", async () => {
+  const { controller, attempts } = aiffTrackReceiver(false);
+  const first = await controller.castTrack(aiff("a"));
+  assert.deepEqual(attempts, ["audio/aiff", "audio/wav"]);
+  assert.equal(first.deliveryMode, "wav-lossless");
+
+  attempts.length = 0;
+  const second = await controller.castTrack(aiff("b"));
+  assert.deepEqual(attempts, ["audio/wav"]);
+  assert.equal(second.currentTrackId, "b");
+});
+
+test("a receiver that plays AIFF keeps the original", async () => {
+  const { controller, attempts } = aiffTrackReceiver(true);
+  await controller.castTrack(aiff("a"));
+  await controller.castTrack(aiff("b"));
+  assert.deepEqual(attempts, ["audio/aiff", "audio/aiff"]);
+});
+
 test("a compact next-track status advances the retained queue current marker", () => {
   const { controller } = receiver();
   controller.state = {
