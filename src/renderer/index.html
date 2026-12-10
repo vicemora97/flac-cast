@@ -142,6 +142,7 @@
       <section id="tracks" class="tracks">
         <div class="empty" data-i18n="selectFlacFolder">Select a folder containing supported audio files to get started.</div>
       </section>
+      <nav id="track-index" class="track-index" data-i18n-aria="trackIndex" aria-label="Track index" hidden></nav>
     </main>
 
     <aside id="library-panel" class="library-panel" hidden>
@@ -267,7 +268,7 @@
         <button id="now-playlist-button" class="now-playlist-button" data-i18n-aria="addCurrentToPlaylist" data-i18n-title="addToPlaylist" aria-label="Add current track to a playlist" title="Add to playlist" disabled><svg class="control-icon" aria-hidden="true"><use href="#icon-plus" /></svg></button>
       </div>
       <div class="transport-controls">
-        <button id="previous-track" class="queue-button" data-i18n-aria="previousTrack" data-i18n-title="previous" aria-label="Previous track" title="Previous"><svg class="control-icon" aria-hidden="true"><use href="#icon-skip-back" /></svg></button>
+        <button id="previous-track" class="queue-button skip-button skip-previous" data-i18n-aria="previousTrack" data-i18n-title="previous" aria-label="Previous track" title="Previous"><svg class="control-icon skip-icon" viewBox="0 0 24 24" aria-hidden="true"><path class="skip-arrow" d="M19 20 9 12l10-8Z" /><path class="skip-barrier" d="M5 19V5" /></svg></button>
         <div class="transport-slot">
           <audio id="player" preload="metadata"></audio>
           <div id="local-player" class="transport-player">
@@ -285,9 +286,21 @@
             <input id="remote-volume" class="volume-slider" type="range" min="0" max="1" value="0.5" step="0.01" data-i18n-aria="castVolume" aria-label="Chromecast volume" />
           </div>
         </div>
-        <button id="next-track" class="queue-button" data-i18n-aria="nextTrack" data-i18n-title="next" aria-label="Next track" title="Next"><svg class="control-icon" aria-hidden="true"><use href="#icon-skip-forward" /></svg></button>
-        <button id="shuffle-button" class="queue-button" data-i18n-aria="enableShuffle" data-i18n-title="shuffle" aria-label="Enable shuffle" title="Shuffle"><svg class="control-icon" aria-hidden="true"><use href="#icon-shuffle" /></svg></button>
-        <button id="repeat-button" class="queue-button repeat-button" data-i18n-aria="enableContextRepeat" data-i18n-title="repeat" aria-label="Repeat the current list" title="Repeat"><svg class="control-icon" aria-hidden="true"><use href="#icon-repeat" /></svg><span id="repeat-mode" class="repeat-mode" hidden></span></button>
+        <button id="next-track" class="queue-button skip-button skip-next" data-i18n-aria="nextTrack" data-i18n-title="next" aria-label="Next track" title="Next"><svg class="control-icon skip-icon" viewBox="0 0 24 24" aria-hidden="true"><path class="skip-arrow" d="m5 4 10 8-10 8Z" /><path class="skip-barrier" d="M19 5v14" /></svg></button>
+        <button id="shuffle-button" class="queue-button" data-i18n-aria="enableShuffle" data-i18n-title="shuffle" aria-label="Enable shuffle" title="Shuffle">
+          <svg class="control-icon shuffle-static-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h2.5c5 0 6.5 10 12.5 10h3m-3-3 3 3-3 3" /><path d="M3 17h2.5C10.5 17 12 7 18 7h3m-3-3 3 3-3 3" /></svg>
+          <span class="shuffle-motion-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 7h2.5c5 0 6.5 10 12.5 10H21" /><path d="M3 17h2.5C10.5 17 12 7 18 7h3" /></svg><i class="shuffle-traveler shuffle-traveler-top"></i><i class="shuffle-traveler shuffle-traveler-bottom"></i></span>
+        </button>
+        <button id="repeat-button" class="queue-button repeat-button" data-i18n-aria="enableContextRepeat" data-i18n-title="repeat" aria-label="Repeat the current list" title="Repeat">
+          <svg class="control-icon repeat-static-icon" aria-hidden="true"><use href="#icon-repeat" /></svg>
+          <span class="repeat-motion-icon" aria-hidden="true">
+            <svg class="repeat-circuit repeat-circuit-context" viewBox="0 0 20 20"><path d="M4 5.5h12.1c1.8 0 2.9 1.2 2.9 3v3c0 1.8-1.1 3-2.9 3H4c-1.8 0-3-1.2-3-3v-3c0-1.8 1.2-3 3-3Z" /></svg>
+            <svg class="repeat-circuit repeat-circuit-track" viewBox="0 0 20 20"><path d="M1.7 10c2.1-6.7 6-6.7 8.3 0s6.2 6.7 8.3 0c-2.1-6.7-6-6.7-8.3 0S3.8 16.7 1.7 10Z" /></svg>
+            <i class="repeat-traveler repeat-traveler-a"></i>
+            <i class="repeat-traveler repeat-traveler-b"></i>
+          </span>
+          <span id="repeat-mode" class="repeat-mode" hidden></span>
+        </button>
       </div>
       <div class="footer-actions">
         <div id="playback-quality" class="playback-quality" data-i18n-title="playbackQuality" title="Playback quality" hidden>— bit / — kHz</div>

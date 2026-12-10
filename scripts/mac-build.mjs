@@ -17,7 +17,7 @@ export function packageMac() {
     asar: { unpack: "**/node_modules/ffmpeg-static/**" },
     prune: true,
     ignore: [
-      /^\/(?:src|docs|scripts|out)(?:\/|$)/,
+      /^\/(?:src|src-tauri|docs|scripts|out)(?:\/|$)/,
       /^\/(?:README\.md|tsconfig\.json)$/
     ],
     appBundleId: "io.github.vicemora97.flaccast",

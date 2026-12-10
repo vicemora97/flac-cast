@@ -4,6 +4,26 @@ All notable changes to Flac Cast are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-10
+
+### Added
+
+- Added **Help → Check for updates**. Installed Windows x64 builds can prepare newer stable updates from GitHub and let you choose when to restart. macOS, Linux, and portable Windows builds offer the official download page. The first public version with this menu must be installed manually.
+- Added native menus, animated playback controls, a badge for manually queued tracks, and a track index that follows the active sort, with collapsible years for date sorting.
+- Added an option, enabled by default, to save synchronized lyrics as local `.lrc` files for offline reuse.
+
+### Changed
+
+- Flac Cast prepares up to five upcoming Cast tracks in the background, including manually queued tracks. It can reuse compatible versions without reloading the current song. Supported originals are preserved; selecting an unprepared file can still take time.
+- Sped up library refreshes with bounded scanning concurrency and avoided rebuilding the view when nothing changed.
+
+### Fixed
+
+- Cast now verifies that the receiver actually started the selected track. Unknown AIFF profiles are tried separately so a rejection cannot start another song. Successful compatibility formats are remembered per receiver for the session. Thanks to [@hellquist413](https://github.com/hellquist413) for reporting [#13](https://github.com/vicemora97/flac-cast/issues/13) and contributing the preventive approach in [#14](https://github.com/vicemora97/flac-cast/pull/14).
+- Prevented stale Cast status from immediately resetting shuffle and repeat.
+- Improved synchronized-lyrics matching and retry behavior for transient LRCLIB failures.
+- Adjusted the library toolbar so controls fit better in narrower windows.
+
 ## [1.1.1] - 2026-10-08
 
 ### Added

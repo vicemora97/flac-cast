@@ -4,6 +4,8 @@ import { basename, dirname, extname, join } from "node:path";
 import { nativeImage } from "electron";
 import { parseFile } from "music-metadata";
 import type { Track } from "../shared/contracts.js";
+import { mapWithConcurrency } from "./async-pool.js";
+import { findAudioFiles, type AudioFile } from "./audio-file-scanner.js";
 import type { MediaServer } from "./media-server.js";
 
 type CachedArtwork = { fileName: string; format: string };
@@ -30,13 +32,13 @@ type CachedTrack = {
 type CachedLibrary = { folder: string; tracks: CachedTrack[] };
 type LibraryCache = { version: 2; libraries: CachedLibrary[] };
 type LegacyLibraryCache = { version: 1; folder: string; tracks: CachedTrack[] };
-type AudioFile = { filePath: string; fileSize: number; modifiedMs: number; filesystemCreatedMs: number };
 type ArtworkData = { data: Uint8Array; format: string };
 type ArtworkEndpoint = { localUrl: string; castUrl?: string };
-type LibraryRefresh = { tracks: Track[]; changed: boolean };
+type LibraryRefresh = { changed: boolean };
 
 const ARTWORK_THUMBNAIL_MAX_EDGE = 512;
 const ARTWORK_THUMBNAIL_FORMAT = "image/jpeg";
+const METADATA_READ_CONCURRENCY = 4;
 
 export class LibraryManager {
   private readonly cachePath: string;
@@ -100,30 +102,29 @@ export class LibraryManager {
 
     const previousByPath = new Map(previous?.tracks.map((track) => [track.filePath, track]));
     const externalArtwork = new Map<string, Promise<ArtworkData | undefined>>();
-    const records: CachedTrack[] = [];
     const discoveredAtMs = Date.now();
-    for (const file of files) {
+    const candidates = await mapWithConcurrency(files, METADATA_READ_CONCURRENCY, async (file) => {
       const cached = previousByPath.get(file.filePath);
       const addedAtMs = cached?.addedAtMs ?? (cached ? file.filesystemCreatedMs : discoveredAtMs);
       if (cached && cached.fileSize === file.fileSize && cached.modifiedMs === file.modifiedMs) {
-        records.push(cached.addedAtMs == null ? { ...cached, addedAtMs } : cached);
+        return cached.addedAtMs == null ? { ...cached, addedAtMs } : cached;
       }
-      else {
-        try {
-          records.push(await this.readTrack(file, externalArtwork, addedAtMs));
-        } catch (error) {
-          console.warn(`No se pudo leer ${file.filePath}`, error);
-        }
+      try {
+        return await this.readTrack(file, externalArtwork, addedAtMs);
+      } catch (error) {
+        console.warn(`No se pudo leer ${file.filePath}`, error);
+        return undefined;
       }
-    }
+    });
+    const records = candidates.filter((record): record is CachedTrack => record !== undefined);
     records.sort(compareCachedTracks);
     if (previous && sameCachedTracks(previous.tracks, records)) {
-      return { tracks: await this.materialize(previous.tracks), changed: false };
+      return { changed: false };
     }
     cache.libraries = cache.libraries.filter((library) => normalizeFolderKey(library.folder) !== key);
     cache.libraries.push({ folder, tracks: records });
     await this.writeCache(cache);
-    return { tracks: await this.materialize(records), changed: true };
+    return { changed: true };
   }
 
   private async readTrack(
@@ -306,24 +307,6 @@ async function findExternalArtwork(folder: string, cache: Map<string, Promise<Ar
   return lookup;
 }
 
-const AUDIO_EXTENSIONS = new Set([".flac", ".wav", ".wave", ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".aif", ".aiff", ".alac"]);
-
-async function findAudioFiles(folder: string): Promise<AudioFile[]> {
-  const result: AudioFile[] = [];
-  for (const entry of await readdir(folder, { withFileTypes: true })) {
-    const filePath = join(folder, entry.name);
-    if (entry.isDirectory()) result.push(...await findAudioFiles(filePath));
-    else if (entry.isFile() && AUDIO_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
-      const details = await stat(filePath);
-      const filesystemCreatedMs = validFileTimestamp(details.birthtimeMs)
-        ?? validFileTimestamp(details.ctimeMs)
-        ?? details.mtimeMs;
-      result.push({ filePath, fileSize: details.size, modifiedMs: details.mtimeMs, filesystemCreatedMs });
-    }
-  }
-  return result;
-}
-
 function contentTypeForExtension(value: string): string {
   switch (value.toLowerCase()) {
     case ".flac": return "audio/flac";
@@ -359,7 +342,4 @@ function sameCachedTracks(a: CachedTrack[], b: CachedTrack[]): boolean {
   });
 }
 function normalizeFolderKey(folder: string): string { return folder.replace(/[\\/]+$/, "").toLocaleLowerCase(); }
-function validFileTimestamp(value: number): number | undefined {
-  return Number.isFinite(value) && value > 0 && value <= Date.now() + 86_400_000 ? value : undefined;
-}
 function isAlreadyExists(error: unknown): boolean { return error instanceof Error && "code" in error && error.code === "EEXIST"; }

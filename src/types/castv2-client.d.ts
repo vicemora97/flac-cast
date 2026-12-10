@@ -34,7 +34,7 @@ declare module "castv2-client" {
     idleReason?: "CANCELLED" | "INTERRUPTED" | "FINISHED" | "ERROR";
     currentTime?: number;
     volume?: { level?: number; muted?: boolean };
-    media?: { duration?: number; customData?: { trackId?: string; deliveryMode?: import("../shared/contracts.js").CastDeliveryMode; deliveryBits?: number; deliverySampleRate?: number; castQueueGroup?: "history" | "current" | "manual" | "scheduled"; castQueueOrder?: number }; metadata?: Record<string, unknown> };
+    media?: { contentId?: string; duration?: number; customData?: { trackId?: string; deliveryMode?: import("../shared/contracts.js").CastDeliveryMode; deliveryBits?: number; deliverySampleRate?: number; castQueueGroup?: "history" | "current" | "manual" | "scheduled"; castQueueOrder?: number }; metadata?: Record<string, unknown> };
     currentItemId?: number;
     items?: Array<{ itemId?: number; media?: { contentId?: string; customData?: { trackId?: string; deliveryMode?: import("../shared/contracts.js").CastDeliveryMode; deliveryBits?: number; deliverySampleRate?: number; castQueueGroup?: "history" | "current" | "manual" | "scheduled"; castQueueOrder?: number } } }>;
     queueData?: { repeatMode?: "REPEAT_OFF" | "REPEAT_ALL" | "REPEAT_SINGLE" | "REPEAT_ALL_AND_SHUFFLE"; shuffle?: boolean; startIndex?: number; startTime?: number };
@@ -44,6 +44,12 @@ declare module "castv2-client" {
       flacCastQueueModes?: {
         repeatMode?: "REPEAT_OFF" | "REPEAT_ALL" | "REPEAT_SINGLE" | "REPEAT_ALL_AND_SHUFFLE";
         shuffle?: boolean;
+      };
+      flacCastStallRecovery?: {
+        attempt?: number;
+        position?: number;
+        recoveryPosition?: number;
+        timestamp?: number;
       };
     };
   };

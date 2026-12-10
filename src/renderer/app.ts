@@ -1,4 +1,4 @@
-import type { CastDevice, CastState, CastTrack, LibraryResult, Playlist, SyncedLyrics, Track } from "../shared/contracts.js";
+import type { ApplicationMenuCommand, CastDevice, CastState, CastTrack, LibraryResult, Playlist, SyncedLyrics, Track } from "../shared/contracts.js";
 import { buildAlbumGroups, type Album } from "./album-grouping.js";
 import { castPlaybackReachedEnd, castQueueCurrentIndex, distinctCastHistory, reconcileCastScheduledFuture, remoteTrackIdForAdoption } from "./cast-playback-state.js";
 import { normalizeCollectionGridSize, normalizeCollectionSortDirection, normalizeCollectionViewMode, sortCollectionItems, summarizeCollectionTracks, type CollectionGridSize, type CollectionSortDirection, type CollectionViewMode } from "./collection-view.js";
@@ -6,6 +6,7 @@ import { getLanguage, normalizeLanguage, setLanguage, t, type AppLanguage } from
 import { localMediaErrorReachedEffectiveEnd } from "./local-playback-state.js";
 import type { SearchTrackRecord, SearchWorkerRequest, SearchWorkerResponse } from "./search-types.js";
 import { PlayerColors } from "./player-colors.js";
+import { buildTrackIndex, type TrackIndexEntry } from "./track-index.js";
 
 type Artist = {
   name: string;
@@ -66,6 +67,7 @@ const collectionSizeSelect = document.querySelector<HTMLSelectElement>("#collect
 const libraryActivity = document.querySelector<HTMLElement>("#library-activity")!;
 const refreshLibraryButton = document.querySelector<HTMLButtonElement>("#refresh-library")!;
 const trackList = document.querySelector<HTMLElement>("#tracks")!;
+const trackIndex = document.querySelector<HTMLElement>("#track-index")!;
 const player = document.querySelector<HTMLAudioElement>("#player")!;
 const localPlayer = document.querySelector<HTMLElement>("#local-player")!;
 const localToggle = document.querySelector<HTMLButtonElement>("#local-toggle")!;
@@ -166,6 +168,8 @@ let lastCastPrewarmSignature = "";
 let castQueueSyncTimer: ReturnType<typeof setTimeout> | undefined;
 let lastCastQueueSignature = "";
 let castQueueModeSyncCount = 0;
+let castQueueLoadsInFlight = 0;
+let castQueueLoadRevision = 0;
 let castRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 let castRefreshInFlight = false;
 let castAutoRecoveryKey = "";
@@ -287,6 +291,7 @@ let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 let searchTrackSignatures = new Map<string, string>();
 let trackSort = normalizeTrackSort(localStorage.getItem("flac-cast-track-sort"));
 let trackSortDirection = normalizeSortDirection(localStorage.getItem("flac-cast-track-sort-direction"), trackSort);
+let expandedTrackIndexYear: string | undefined;
 let collectionSortDirection: CollectionSortDirection = normalizeCollectionSortDirection(localStorage.getItem("flac-cast-collection-sort-direction"));
 let collectionViewMode: CollectionViewMode = normalizeCollectionViewMode(localStorage.getItem("flac-cast-collection-view"));
 let collectionGridSize: CollectionGridSize = normalizeCollectionGridSize(localStorage.getItem("flac-cast-collection-grid-size"));
@@ -361,6 +366,7 @@ trackSortSelect.addEventListener("change", () => {
     localStorage.setItem("flac-cast-track-sort-direction", trackSortDirection);
   }
   trackSort = nextSort;
+  expandedTrackIndexYear = undefined;
   localStorage.setItem("flac-cast-track-sort", trackSort);
   renderSortDirectionOptions();
   if (searchQuery) showSearchResults();
@@ -368,6 +374,7 @@ trackSortSelect.addEventListener("change", () => {
 });
 trackOrderSelect.addEventListener("change", () => {
   trackSortDirection = normalizeSortDirection(trackOrderSelect.value, trackSort);
+  expandedTrackIndexYear = undefined;
   localStorage.setItem("flac-cast-track-sort-direction", trackSortDirection);
   renderSortDirectionOptions();
   if (searchQuery) showSearchResults();
@@ -417,8 +424,14 @@ librarySearch.addEventListener("input", () => {
     renderLibraryLocation(currentLibraryLocation, 0);
   }
 });
-previousTrackButton.addEventListener("click", () => void playPrevious());
-nextTrackButton.addEventListener("click", () => void playNext());
+previousTrackButton.addEventListener("click", () => {
+  animateSkipButton(previousTrackButton);
+  void playPrevious();
+});
+nextTrackButton.addEventListener("click", () => {
+  animateSkipButton(nextTrackButton);
+  void playNext();
+});
 shuffleButton.addEventListener("click", toggleShuffle);
 repeatButton.addEventListener("click", toggleRepeat);
 player.addEventListener("ended", () => advanceAfterLocalTerminal("local-ended"));
@@ -449,9 +462,20 @@ localVolume.addEventListener("input", () => {
   updateRangeProgress(localVolume, player.volume, 1);
 });
 window.hires.onTaskbarPlaybackCommand((command) => {
-  if (command === "previous") void playPrevious();
-  else if (command === "next") void playNext();
+  if (command === "previous") {
+    animateSkipButton(previousTrackButton);
+    void playPrevious();
+  } else if (command === "next") {
+    animateSkipButton(nextTrackButton);
+    void playNext();
+  }
   else void togglePlayback("windows-media-control");
+});
+window.hires.onApplicationMenuCommand(handleApplicationMenuCommand);
+window.hires.onCastConversionReady((deviceId) => {
+  if (!currentCastState.connected || currentCastState.deviceId !== deviceId || currentCastState.queueActive !== true) return;
+  lastCastQueueSignature = "";
+  scheduleCastQueueSync();
 });
 updateQueueButtons();
 updateRangeProgress(localVolume, 1, 1);
@@ -569,17 +593,16 @@ queueClear.addEventListener("click", clearUpcomingQueue);
 lyricsButton.addEventListener("click", () => void handleLyricsButton());
 
 async function handleLyricsButton(): Promise<void> {
-  if (lyricsButton.disabled || !selectedTrack) return;
+  if (!selectedTrack) return;
   if (!lyricsPanel.hidden) {
     setLyricsPanelOpen(false);
     return;
   }
-  if (lyricsViewState === "idle" || lyricsViewState === "error") await loadLyrics(selectedTrack);
-  if (lyricsViewState === "idle" || lyricsViewState === "loading" || lyricsViewState === "error") return;
   castPanel.hidden = true;
   libraryPanel.hidden = true;
   setQueuePanelOpen(false);
   setLyricsPanelOpen(true);
+  if (lyricsViewState === "idle" || lyricsViewState === "error") await loadLyrics(selectedTrack);
 }
 lyricsClose.addEventListener("click", () => setLyricsPanelOpen(false));
 playlistEditCancel.addEventListener("click", closePlaylistEditDialog);
@@ -602,6 +625,7 @@ document.addEventListener("keydown", (event) => {
 });
 window.addEventListener("resize", () => {
   positionActiveTabIndicator();
+  positionTrackIndex();
   scheduleNowPlayingMarquees();
 });
 window.addEventListener("scroll", handleWindowScroll, { passive: true });
@@ -664,11 +688,15 @@ async function refreshLibraryManually(): Promise<void> {
   try {
     const result = await window.hires.refreshLibrary();
     if (operation !== libraryOperation) return;
-    const detailOpen = trackList.classList.contains("album-detail")
-      || trackList.classList.contains("artist-detail")
-      || trackList.classList.contains("playlist-detail");
-    if (detailOpen) updateLibraryState(result);
-    else applyLibraryResult(result, getCurrentView());
+    // A full refresh still verifies the NAS, but an unchanged index does not
+    // need to rebuild hundreds of DOM rows or replace the active track graph.
+    if (result.changed !== false) {
+      const detailOpen = trackList.classList.contains("album-detail")
+        || trackList.classList.contains("artist-detail")
+        || trackList.classList.contains("playlist-detail");
+      if (detailOpen) updateLibraryState(result);
+      else applyLibraryResult(result, getCurrentView());
+    }
     if (result.cacheUsed) {
       const unavailable = result.unavailableFolders?.length ?? 0;
       countLabel.textContent = `${formatTrackCount(result.tracks.length)} · ${formatOfflineFolderCount(unavailable)}`;
@@ -717,6 +745,10 @@ async function initializeLibrary(): Promise<void> {
       const unavailable = refreshed.unavailableFolders?.length ?? 0;
       countLabel.textContent = `${formatTrackCount(refreshed.tracks.length)} · ${formatOfflineFolderCount(unavailable)}`;
       folderLabel.title = t("cachedIndex");
+      return;
+    }
+    if (refreshed.changed === false) {
+      countLabel.textContent = formatTrackCount(refreshed.tracks.length);
       return;
     }
     if (sameLibrary(libraryTracks, refreshed.tracks)) {
@@ -947,6 +979,7 @@ function updateSearchNavigation(query: string): void {
 
 function showSearchResults(delay = SEARCH_DEBOUNCE_MS): void {
   if (!searchQuery) return;
+  hideTrackIndex();
   const requestId = ++searchRequestId;
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
   if (searchWorkerFailed || !searchWorker) {
@@ -1001,6 +1034,7 @@ function renderFallbackSearchResults(): void {
 }
 
 function renderSearchMatches(matches: Track[], total: number): void {
+  hideTrackIndex();
   trackList.className = "tracks search-results";
   trackList.replaceChildren();
   if (matches.length === 0) {
@@ -1435,15 +1469,92 @@ function showTracks(): void {
   setActiveTab("tracks");
   trackList.className = "tracks";
   trackList.replaceChildren();
+  hideTrackIndex();
   if (libraryTracks.length === 0) {
     trackList.replaceChildren(createTextElement("div", "empty", t("noFlacFiles")));
     return;
   }
 
   const sortedTracks = sortTracks(libraryTracks, trackSort, trackSortDirection);
+  const rowsByTrackId = new Map<string, HTMLElement>();
   sortedTracks.forEach((track) => {
-    trackList.append(createTrackRow(track, sortedTracks));
+    const row = createTrackRow(track, sortedTracks);
+    rowsByTrackId.set(track.id, row);
+    trackList.append(row);
   });
+  renderTrackIndex(sortedTracks, rowsByTrackId);
+}
+
+function renderTrackIndex(tracks: Track[], rowsByTrackId: Map<string, HTMLElement>): void {
+  trackIndex.replaceChildren();
+  trackIndex.classList.remove("track-index-spread");
+  const entries = buildTrackIndex(tracks, trackSort, trackSortDirection, getLanguage());
+  trackIndex.dataset.kind = trackSort;
+  const yearEntries = entries.filter((entry) => entry.children?.length);
+  if (trackSort === "added" && yearEntries.length > 0 && !yearEntries.some((entry) => entry.key === expandedTrackIndexYear)) {
+    expandedTrackIndexYear = yearEntries[0]!.key;
+  }
+  for (const entry of entries) {
+    if (entry.children?.length) {
+      const expanded = entry.key === expandedTrackIndexYear;
+      const yearButton = document.createElement("button");
+      yearButton.type = "button";
+      yearButton.className = `track-index-item track-index-year${expanded ? " active" : ""}`;
+      yearButton.textContent = entry.label;
+      yearButton.setAttribute("aria-expanded", String(expanded));
+      const label = t("showTrackIndexYear", { year: entry.label });
+      yearButton.title = label;
+      yearButton.setAttribute("aria-label", label);
+      yearButton.addEventListener("click", () => {
+        if (expandedTrackIndexYear === entry.key) return;
+        expandedTrackIndexYear = entry.key;
+        renderTrackIndex(tracks, rowsByTrackId);
+      });
+      trackIndex.append(yearButton);
+      if (expanded) entry.children.forEach((month) => appendTrackIndexJump(month, rowsByTrackId, "track-index-month"));
+    } else {
+      appendTrackIndexJump(entry, rowsByTrackId);
+    }
+  }
+  trackIndex.hidden = entries.length === 0;
+  requestAnimationFrame(positionTrackIndex);
+}
+
+function appendTrackIndexJump(entry: TrackIndexEntry, rowsByTrackId: Map<string, HTMLElement>, className = ""): void {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `track-index-item${className ? ` ${className}` : ""}`;
+  button.textContent = entry.label;
+  button.disabled = !entry.trackId;
+  const label = t("jumpToTrackGroup", { group: entry.label });
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  if (entry.trackId) {
+    button.addEventListener("click", () => {
+      rowsByTrackId.get(entry.trackId!)?.scrollIntoView({
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+        block: "start"
+      });
+    });
+  }
+  trackIndex.append(button);
+}
+
+function hideTrackIndex(): void {
+  trackIndex.hidden = true;
+  trackIndex.replaceChildren();
+  trackIndex.classList.remove("track-index-spread");
+}
+
+function positionTrackIndex(): void {
+  if (trackIndex.hidden) return;
+  const listTop = trackList.getBoundingClientRect().top;
+  const toolbarBottom = libraryToolbar.classList.contains("scroll-hidden")
+    ? 8
+    : libraryToolbar.getBoundingClientRect().bottom + 8;
+  trackIndex.style.top = `${Math.round(Math.max(8, listTop, toolbarBottom))}px`;
+  trackIndex.classList.add("track-index-spread");
+  if (trackIndex.scrollHeight > trackIndex.clientHeight + 1) trackIndex.classList.remove("track-index-spread");
 }
 
 function showAlbums(): void {
@@ -2052,6 +2163,7 @@ function renderQueue(): void {
   const upcomingCount = manualQueue.length + scheduled.length;
   queueCount.textContent = String(manualQueue.length);
   queueCount.hidden = manualQueue.length === 0;
+  queuePanelButton.classList.toggle("has-manual-queue", manualQueue.length > 0);
   queuePanelButton.classList.toggle("active", !queuePanel.hidden);
   queuePanelButton.setAttribute("aria-expanded", String(!queuePanel.hidden));
   queueClear.disabled = manualQueue.length === 0;
@@ -2250,6 +2362,8 @@ async function castCurrentQueue(startTimeSeconds = 0): Promise<CastState> {
   });
   const signature = castQueueSignature();
   lastCastQueueSignature = signature;
+  castQueueLoadsInFlight += 1;
+  castQueueLoadRevision += 1;
   try {
     return await window.hires.castQueue({
       tracks: plan.tracks,
@@ -2261,6 +2375,9 @@ async function castCurrentQueue(startTimeSeconds = 0): Promise<CastState> {
   } catch (error) {
     if (lastCastQueueSignature === signature) lastCastQueueSignature = "";
     throw error;
+  } finally {
+    castQueueLoadsInFlight -= 1;
+    castQueueLoadRevision += 1;
   }
 }
 
@@ -2438,8 +2555,21 @@ async function refreshCastState(render = true): Promise<void> {
   try {
     const refreshVolume = render && Date.now() - lastCastVolumeRefreshAt >= 5_000;
     const previousCastState = currentCastState;
-    currentCastState = await window.hires.getCastState(refreshVolume);
+    const loadRevision = castQueueLoadRevision;
+    const state = await window.hires.getCastState(refreshVolume);
     if (refreshVolume) lastCastVolumeRefreshAt = Date.now();
+    if (loadRevision !== castQueueLoadRevision) return;
+    if (castQueueLoadsInFlight > 0) {
+      // The load may still fall back to the requested track. Don't adopt a
+      // skipped item or start parallel recovery using a transient status.
+      if (render && state.connected && state.playerState === "BUFFERING"
+        && state.currentTrackId === selectedTrack?.id) {
+        currentCastState = state;
+        renderCastState();
+      }
+      return;
+    }
+    currentCastState = state;
     observePendingCastSeek(currentCastState);
     if (currentCastState.connected && currentCastState.playerState === "PAUSED"
       && previousCastState.playerState !== "PAUSED" && castPlaybackIntent !== "pause") {
@@ -2519,9 +2649,12 @@ async function refreshCastState(render = true): Promise<void> {
     // starts that item twice: once from the receiver and once from the renderer.
     // Only the single-item compatibility pipeline needs desktop auto-advance.
     const receiverOwnsAutoAdvance = currentCastState.queueActive === true;
-    if (receiverOwnsAutoAdvance && (finished || bufferingAtEnd) && terminalStateBelongsToSelectedTrack && selectedTrack && !trackChangeInProgress && autoAdvancedTrackId !== selectedTrack.id) {
+    const stoppedAtPreparationBoundary = currentCastState.queuePreparationBlocked === true
+      && currentCastState.playerState === "IDLE" && currentCastState.idleReason === "FINISHED"
+      && castQueueCurrentIndex(currentCastState.queueItems ?? [], selectedTrack?.id ?? "") === (currentCastState.queueItems?.length ?? 0) - 1;
+    if (receiverOwnsAutoAdvance && !stoppedAtPreparationBoundary && (finished || bufferingAtEnd) && terminalStateBelongsToSelectedTrack && selectedTrack && !trackChangeInProgress && autoAdvancedTrackId !== selectedTrack.id) {
       scheduleCastQueueAdvanceWatchdog(selectedTrack.id);
-    } else if (!receiverOwnsAutoAdvance && finished && terminalStateBelongsToSelectedTrack && selectedTrack && !trackChangeInProgress && autoAdvancedTrackId !== selectedTrack.id) {
+    } else if ((!receiverOwnsAutoAdvance || stoppedAtPreparationBoundary) && finished && terminalStateBelongsToSelectedTrack && selectedTrack && !trackChangeInProgress && autoAdvancedTrackId !== selectedTrack.id) {
       cancelCastQueueAdvanceWatchdog();
       autoAdvancedTrackId = selectedTrack.id;
       void playNext(true, "cast-terminal");
@@ -2892,8 +3025,8 @@ async function loadLyrics(track: Track): Promise<void> {
   activeLyricsLine = -1;
   lyricsButton.disabled = true;
   lyricsButton.title = t("searchingLyrics");
-  lyricsButton.classList.remove("active");
-  lyricsButton.setAttribute("aria-expanded", "false");
+  lyricsButton.classList.add("active");
+  lyricsButton.setAttribute("aria-expanded", "true");
   lyricsTitle.textContent = track.title;
   lyricsArtist.textContent = displayArtist(track.artist);
   lyricsLines.replaceChildren(createTextElement("p", "lyrics-loading", t("searchingLyrics")));
@@ -2928,7 +3061,6 @@ async function loadLyrics(track: Track): Promise<void> {
     lyricsViewState = "error";
     lyricsButton.disabled = false;
     lyricsButton.title = t("lyricsFailed");
-    setLyricsPanelOpen(false);
     renderLyricsMessage(t("lyricsFailed"));
   }
 }
@@ -3041,11 +3173,7 @@ function updateLyricsSync(currentTime: number): void {
 }
 
 function setLyricsPanelOpen(open: boolean): void {
-  const visible = open
-    && !lyricsButton.disabled
-    && lyricsViewState !== "idle"
-    && lyricsViewState !== "loading"
-    && lyricsViewState !== "error";
+  const visible = open && selectedTrack != null;
   lyricsPanel.hidden = !visible;
   lyricsButton.classList.toggle("active", visible);
   lyricsButton.setAttribute("aria-expanded", String(visible));
@@ -3061,6 +3189,7 @@ function handleWindowScroll(): void {
   if (toolbarScrollFrame !== undefined) return;
   toolbarScrollFrame = requestAnimationFrame(() => {
     toolbarScrollFrame = undefined;
+    positionTrackIndex();
     const nextY = Math.max(0, window.scrollY);
     const delta = nextY - toolbarScrollY;
     toolbarScrollY = nextY;
@@ -3093,6 +3222,7 @@ function handleWindowScroll(): void {
 
 function showLibraryToolbar(): void {
   libraryToolbar.classList.remove("scroll-hidden");
+  requestAnimationFrame(positionTrackIndex);
 }
 
 function getPlaybackTime(): number {
@@ -3147,6 +3277,7 @@ function setActiveTab(tab: LibraryView): void {
   trackSortControl.hidden = tab !== "tracks";
   trackOrderControl.hidden = tab !== "tracks";
   collectionViewControls.hidden = !collectionActive;
+  if (tab !== "tracks") hideTrackIndex();
   syncCollectionViewControls();
   positionActiveTabIndicator();
   if (changed) requestAnimationFrame(() => window.scrollTo({ top: viewScrollPositions[tab] ?? 0 }));
@@ -3440,6 +3571,8 @@ function renderShuffleAndRepeatLabels(): void {
   shuffleButton.title = shuffleEnabled ? t("shuffleEnabled") : t("shuffle");
   shuffleButton.setAttribute("aria-label", shuffleEnabled ? t("shuffleEnabled") : t("enableShuffle"));
   repeatButton.classList.toggle("active", repeatMode !== "off");
+  repeatButton.classList.toggle("repeat-context", repeatMode === "context");
+  repeatButton.classList.toggle("repeat-track", repeatMode === "track");
   repeatButton.setAttribute("aria-pressed", String(repeatMode !== "off"));
   repeatModeLabel.hidden = repeatMode !== "track";
   repeatModeLabel.textContent = repeatMode === "track" ? "1" : "";
@@ -3583,19 +3716,21 @@ function handleKeyboardShortcut(event: KeyboardEvent): void {
 }
 
 function scheduleCastPrewarm(): void {
-  if (castPrewarmTimer) clearTimeout(castPrewarmTimer);
-  castPrewarmTimer = undefined;
   if (!currentCastState.connected || currentCastState.deliveryPhase !== "playing") {
+    if (castPrewarmTimer) {
+      clearTimeout(castPrewarmTimer);
+      castPrewarmTimer = undefined;
+      lastCastPrewarmSignature = "";
+    }
     if (!currentCastState.connected) lastCastPrewarmSignature = "";
     return;
   }
-  const upcoming = [
-    ...manualQueue,
-    ...playbackQueue.slice(Math.max(0, queueIndex + 1))
-  ].slice(0, 5);
-  if (upcoming.length === 0) return;
-  const signature = `${currentCastState.deviceId ?? "cast"}:${upcoming.map((track) => track.id).join("|")}`;
+  const plan = buildCastQueuePlan();
+  const upcoming = plan.tracks.slice(plan.currentIndex + 1, plan.currentIndex + 6);
+  const signature = `${currentCastState.deviceId ?? "cast"}:${currentCastState.deliveryMode ?? ""}:${upcoming.map((track) => track.id).join("|")}`;
   if (signature === lastCastPrewarmSignature) return;
+  if (castPrewarmTimer) clearTimeout(castPrewarmTimer);
+  castPrewarmTimer = undefined;
   lastCastPrewarmSignature = signature;
   const generation = castSessionGeneration;
   castPrewarmTimer = setTimeout(() => {
@@ -3685,7 +3820,63 @@ function createIcon(name: IconName, className = "control-icon"): SVGSVGElement {
 }
 
 function setButtonIcon(button: HTMLButtonElement, name: "play" | "pause"): void {
-  button.replaceChildren(createIcon(name));
+  let glyph = button.querySelector<HTMLElement>(".transport-toggle-glyph");
+  if (!glyph) {
+    glyph = document.createElement("span");
+    glyph.className = "transport-toggle-glyph";
+    glyph.append(
+      createIcon("play", "control-icon transport-state-icon transport-state-play"),
+      createIcon("pause", "control-icon transport-state-icon transport-state-pause")
+    );
+    button.replaceChildren(glyph);
+  }
+  button.classList.toggle("show-pause", name === "pause");
+  button.dataset.transportState = name;
+}
+
+function animateSkipButton(button: HTMLButtonElement): void {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  button.classList.remove("skip-animating");
+  void button.offsetWidth;
+  button.classList.add("skip-animating");
+  window.setTimeout(() => button.classList.remove("skip-animating"), 700);
+}
+
+function handleApplicationMenuCommand(command: ApplicationMenuCommand): void {
+  switch (command) {
+    case "add-library": void addLibrary(); break;
+    case "refresh-library": void refreshLibraryManually(); break;
+    case "toggle-playback": void togglePlayback("application-menu"); break;
+    case "previous-track":
+      animateSkipButton(previousTrackButton);
+      void playPrevious();
+      break;
+    case "next-track":
+      animateSkipButton(nextTrackButton);
+      void playNext();
+      break;
+    case "toggle-shuffle": toggleShuffle(); break;
+    case "cycle-repeat": toggleRepeat(); break;
+    case "view-tracks": openLibraryView("tracks"); break;
+    case "view-albums": openLibraryView("albums"); break;
+    case "view-artists": openLibraryView("artists"); break;
+    case "view-playlists": openLibraryView("playlists"); break;
+    case "view-about": openLibraryView("about"); break;
+    case "show-libraries":
+      castPanel.hidden = true;
+      setQueuePanelOpen(false);
+      setLyricsPanelOpen(false);
+      libraryPanel.hidden = false;
+      break;
+    case "show-player-colors":
+      document.querySelector<HTMLButtonElement>("#player-colors")?.click();
+      break;
+    case "display-auto": applyDisplayMode("auto"); break;
+    case "display-sdr": applyDisplayMode("sdr"); break;
+    case "display-hdr": applyDisplayMode("hdr"); break;
+    case "language-en": changeLanguage("en"); break;
+    case "language-es": changeLanguage("es"); break;
+  }
 }
 
 function initializeUiScale(): void {

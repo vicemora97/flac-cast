@@ -25,6 +25,7 @@ type QueueModeState = {
   shuffle: boolean;
 };
 type QueueModeIntent = QueueModeState & { protectedUntil: number };
+type QueueLoadResult = boolean | "skipped";
 export type PreferredCastDelivery = "original" | "compatible" | "wav";
 
 export class CastController {
@@ -44,6 +45,7 @@ export class CastController {
   private activeQueueGeneration = 0;
   private pendingQueueCommand?: { player: DefaultMediaReceiver; settled: Promise<void> };
   private queueModeIntent?: QueueModeIntent;
+  private queuePreparationBlocked = false;
   private readonly receiverProfiles = new Map<string, Map<string, PreferredCastDelivery>>();
   private lastStatusDiagnosticSignature = "";
 
@@ -83,7 +85,7 @@ export class CastController {
   }
 
   getState(): CastState {
-    const state = { ...this.state };
+    const state = { ...this.state, queuePreparationBlocked: this.state.queueActive === true && this.queuePreparationBlocked };
     if (state.playerState === "PLAYING" && state.currentTime != null) {
       const elapsed = (Date.now() - this.stateUpdatedAt) / 1000;
       state.currentTime = Math.min(state.duration ?? Number.POSITIVE_INFINITY, state.currentTime + elapsed);
@@ -96,9 +98,19 @@ export class CastController {
   }
 
   getPreferredPrewarmDelivery(track: CastTrack): PreferredCastDelivery {
-    const deviceId = this.state.deviceId;
-    if (!deviceId || !isFlac(track)) return "original";
-    return this.receiverProfiles.get(deviceId)?.get(deliveryProfileKey(track)) ?? "original";
+    return this.learnedDelivery(track) ?? "original";
+  }
+
+  canQueueOriginal(track: CastTrack): boolean {
+    const preferred = this.learnedDelivery(track);
+    return preferred === "original" || (preferred === undefined && !isAiff(track));
+  }
+
+  shouldPrewarmWav(track: CastTrack): boolean {
+    const preferred = this.learnedDelivery(track);
+    // Also prepare a standby WAV for an unfamiliar AIFF. It can be reused
+    // after a failed original probe, but doesn't replace a playable original.
+    return preferred === "wav" || (preferred === undefined && isAiff(track));
   }
 
   async getFreshState(): Promise<CastState> {
@@ -232,7 +244,8 @@ export class CastController {
     let directUrl = track.castUrl;
     let directTypes = directContentTypes(track);
     let directMode: CastState["deliveryMode"] = "original";
-    if (isFlac(track)) {
+    const preferred = this.learnedDelivery(track);
+    if (isFlac(track) && preferred !== "wav" && preferred !== "compatible") {
       try {
         const prepared = await this.prepareFlac(track);
         directUrl = prepared.url;
@@ -243,7 +256,8 @@ export class CastController {
       }
     }
 
-    if (await this.tryDirectCandidates(track, directUrl, directTypes, metadata, directMode, startTime, "initial")) {
+    const requiresConversion = preferred === "wav" || preferred === "compatible";
+    if (!requiresConversion && await this.tryDirectCandidates(track, directUrl, directTypes, metadata, directMode, startTime, "initial")) {
       this.rememberDelivery(track, "original");
       return this.getState();
     }
@@ -251,7 +265,8 @@ export class CastController {
     // A stale Default Media Receiver session can answer with a media error even
     // when the exact same file is valid after reconnecting. Recover once and
     // retry the original URL (with a cache-busting query) before transcoding.
-    if (allowSessionRecovery && await this.recoverCurrentDevice(`direct playback failed for ${track.id}`, recoveryDeviceId)) {
+    if (!requiresConversion && allowSessionRecovery
+      && await this.recoverCurrentDevice(`direct playback failed for ${track.id}`, recoveryDeviceId)) {
       // Reconnecting replaces the receiver state. Restore the track identity
       // before the retry so compact MEDIA_STATUS frames (including a later
       // anonymous FINISHED) still belong to the active track.
@@ -265,7 +280,7 @@ export class CastController {
 
     const compatibleBits: 16 | 24 = track.bitsPerSample && track.bitsPerSample > 16 ? 24 : 16;
     const compatibleRate = compatibleSampleRate(track.sampleRate);
-    if (isFlac(track)) {
+    if (isFlac(track) && preferred !== "wav") {
       this.state = {
         ...this.state,
         playerState: "BUFFERING",
@@ -326,7 +341,15 @@ export class CastController {
       trackIds: tracks.map((track) => track.id),
       queueAllowed: this.queueAllowed
     });
-    if (!this.queueAllowed) return this.castTrack(current, request.startTimeSeconds ?? 0);
+    const preparedConversion = current.castDeliveryMode === "wav-lossless" || current.castDeliveryMode === "flac-compatible";
+    const fallbackTrack = preparedConversion ? { ...current, castUrl: current.castOriginalUrl ?? current.castUrl,
+      contentType: current.castOriginalContentType, castDeliveryMode: undefined,
+      castDeliveryBits: undefined, castDeliverySampleRate: undefined, castOriginalContentType: undefined } : current;
+    // Probe unfamiliar AIFF and serve missing conversions as single items.
+    // A conversion already on disk can start directly in the native queue.
+    if (!this.queueAllowed || (!preparedConversion && !this.canQueueOriginal(current))) {
+      return this.castTrack(fallbackTrack, request.startTimeSeconds ?? 0);
+    }
     if (!this.player || !this.state.connected) throw new Error("Primero selecciona un dispositivo Chromecast");
     if (!current.castUrl) throw new Error("No hay una dirección de red local disponible para esta pista");
     const recoveryDeviceId = this.state.deviceId;
@@ -336,10 +359,10 @@ export class CastController {
 
     let contentId = current.castUrl;
     let contentType = directContentTypes(current)[0] ?? "application/octet-stream";
-    let deliveryMode: NonNullable<CastState["deliveryMode"]> = "original";
-    this.primeTrackState(current, startTime, isFlac(current) ? "flac-cached" : "original");
+    let deliveryMode: NonNullable<CastState["deliveryMode"]> = preparedConversion ? current.castDeliveryMode! : "original";
+    this.primeTrackState(current, startTime, preparedConversion ? deliveryMode : isFlac(current) ? "flac-cached" : "original");
 
-    if (isFlac(current)) {
+    if (!preparedConversion && isFlac(current)) {
       try {
         const prepared = await this.prepareFlac(current);
         contentId = prepared.url;
@@ -350,8 +373,9 @@ export class CastController {
       }
     }
 
-    if (await this.tryQueueLoad(tracks, currentIndex, contentId, contentType, deliveryMode, request, startTime)) {
-      this.rememberDelivery(current, "original");
+    let loaded = await this.tryQueueLoad(tracks, currentIndex, contentId, contentType, deliveryMode, request, startTime);
+    if (loaded === true) {
+      this.rememberDelivery(current, preparedConversion ? (deliveryMode === "wav-lossless" ? "wav" : "compatible") : "original");
       return this.getState();
     }
 
@@ -359,21 +383,28 @@ export class CastController {
     // Rebuild that session once and retry the exact queue before degrading to
     // single-item playback. The retry token prevents a stale media response
     // from being reused while leaving every later queue item unchanged.
-    if (await this.recoverCurrentDevice(`queue playback failed for ${current.id}`, recoveryDeviceId)) {
+    if (loaded !== "skipped" && await this.recoverCurrentDevice(`queue playback failed for ${current.id}`, recoveryDeviceId)) {
       this.primeTrackState(current, startTime, deliveryMode);
       const retryContentId = appendRetryToken(contentId);
-      if (await this.tryQueueLoad(tracks, currentIndex, retryContentId, contentType, deliveryMode, request, startTime)) {
-        this.rememberDelivery(current, "original");
+      loaded = await this.tryQueueLoad(tracks, currentIndex, retryContentId, contentType, deliveryMode, request, startTime);
+      if (loaded === true) {
+        this.rememberDelivery(current, preparedConversion ? (deliveryMode === "wav-lossless" ? "wav" : "compatible") : "original");
         return this.getState();
       }
     }
+
+    // A skip does not mean the receiver lacks queue support. Don't send the
+    // same queue again or disable queues for subsequent compatible tracks.
+    // Keep the original source URL available to the normal compatibility
+    // path if the receiver fails to start the prepared queue.
+    if (loaded === "skipped") return this.castTrack(fallbackTrack, startTime, false);
 
     // QUEUE_LOAD is optional compatibility surface. If the receiver rejects it,
     // switch to the proven single-item pipeline only after the bounded recovery
     // attempt. This prevents both false capability negatives and retry loops.
     console.warn("[cast] queueLoad failed after session recovery; switching this connection to single-item playback");
     this.queueAllowed = false;
-    const restored = await this.castTrack(current, startTime, false);
+    const restored = await this.castTrack(fallbackTrack, startTime, false);
     this.state = { ...restored, queueActive: false };
     return this.getState();
   }
@@ -389,8 +420,8 @@ export class CastController {
       idleReason: undefined,
       error: undefined,
       deliveryMode,
-      deliveryBits: track.bitsPerSample,
-      deliverySampleRate: track.sampleRate,
+      deliveryBits: track.castDeliveryBits ?? track.bitsPerSample,
+      deliverySampleRate: track.castDeliverySampleRate ?? track.sampleRate,
       deliveryPhase: "preparing",
       currentTime: startTime,
       duration: track.durationSeconds,
@@ -409,7 +440,9 @@ export class CastController {
     // user intent until the receiver explicitly acknowledges it; otherwise a
     // second click activates and reshuffles again instead of turning it off.
     this.rememberQueueModeIntent(request);
-    return this.enqueueQueueMutation(request, () => this.updateQueueModesNow(request));
+    return this.enqueueQueueMutation(request, () => this.queuePreparationBlocked
+      || request.tracks.slice(request.currentIndex + 1).some((track) => track.castRequiresPreparation)
+      ? this.updateQueueNow(request) : this.updateQueueModesNow(request));
   }
 
   private rememberQueueModeIntent(request: Pick<CastQueueRequest, "repeatMode" | "shuffle">): void {
@@ -526,7 +559,7 @@ export class CastController {
     // current media item.
     const latest = await this.readQueueStatus(player);
     if (!this.queueRequestMatches(latest, request)) return this.getState();
-    const updated = await this.sendQueueModeUpdate(player, request, latest);
+    const updated = await this.sendQueueModeUpdate(player, this.receiverQueueModes(request), latest);
     if (this.player !== player) throw new Error("La sesión Chromecast cambió mientras se actualizaba la repetición");
     this.applyStatus(updated);
     this.state = { ...this.state, queueActive: true };
@@ -543,7 +576,7 @@ export class CastController {
     if (!this.queueRequestMatches(status, request)) return this.getState();
 
     const currentIndex = Math.max(0, Math.min(request.tracks.length - 1, request.currentIndex));
-    const desiredFuture = request.tracks.slice(currentIndex + 1, 40).filter((track) => Boolean(track.castUrl));
+    const desiredFuture = castableFuture(request.tracks.slice(currentIndex + 1, 40));
     const currentItemId = status.currentItemId;
     const currentPosition = currentItemId == null ? -1 : (status.items ?? []).findIndex((item) => item.itemId === currentItemId);
     if (currentItemId == null || currentPosition < 0) throw new Error("Chromecast no informó el elemento actual de la cola");
@@ -559,9 +592,18 @@ export class CastController {
     const usedItemIds = new Set<number>();
     const retainedItemByDesiredIndex = new Map<number, number>();
     for (const [index, track] of desiredFuture.entries()) {
-      const match = existingFuture.find((item) => item.itemId != null
+      const candidates = existingFuture.filter((item) => item.itemId != null
         && !usedItemIds.has(item.itemId)
         && item.media?.customData?.trackId === track.id);
+      const exact = candidates.find((item) => item.media?.contentId === track.castUrl);
+      const converted = track.castDeliveryMode === "wav-lossless" || track.castDeliveryMode === "flac-compatible";
+      // An already-loaded original must be replaced when compatibility
+      // required a conversion. Ordinary cache URL changes should not churn
+      // the native queue; a compact report may omit the URL but retain mode.
+      const match = exact ?? (converted
+        ? candidates.find((item) => item.media?.contentId == null
+          && item.media?.customData?.deliveryMode === track.castDeliveryMode)
+        : candidates[0]);
       if (match?.itemId != null) {
         usedItemIds.add(match.itemId);
         retainedItemByDesiredIndex.set(index, match.itemId);
@@ -616,9 +658,16 @@ export class CastController {
     for (const track of desiredFuture) {
       desiredTrackCounts.set(track.id, (desiredTrackCounts.get(track.id) ?? 0) + 1);
     }
+    const originalFutureIds = new Set(existingFuture.flatMap((item) => item.itemId ?? []));
     const obsoleteFutureIds: number[] = [];
     for (const item of currentFutureAfterInsert) {
       if (item.itemId == null) continue;
+      // Any old future item not selected for retention has either been
+      // removed locally or replaced (possibly by the same track in WAV).
+      if (originalFutureIds.has(item.itemId) && !usedItemIds.has(item.itemId)) {
+        obsoleteFutureIds.push(item.itemId);
+        continue;
+      }
       const trackId = item.media?.customData?.trackId ?? "";
       const remaining = desiredTrackCounts.get(trackId) ?? 0;
       if (remaining > 0) desiredTrackCounts.set(trackId, remaining - 1);
@@ -668,11 +717,13 @@ export class CastController {
       status = await this.readQueueStatus(player);
     }
 
-    const desiredRepeatMode = castRepeatMode(request.repeatMode);
+    this.queuePreparationBlocked = request.tracks.slice(currentIndex + 1, 40).some((track) => track.castRequiresPreparation);
+    const modes = this.receiverQueueModes(request);
+    const desiredRepeatMode = castRepeatMode(modes.repeatMode);
     if (!this.queueRequestMatches(status, request)) return this.getState();
     const shuffleChanged = this.state.customReceiver === true && reportedCastShuffle(status) !== request.shuffle;
     if (reportedCastRepeatMode(status) !== desiredRepeatMode || shuffleChanged) {
-      status = await this.sendQueueModeUpdate(player, request, status);
+      status = await this.sendQueueModeUpdate(player, modes, status);
     }
     if (this.player !== player) throw new Error("La sesión Chromecast cambió mientras se actualizaba la cola");
     this.applyStatus(status);
@@ -729,6 +780,12 @@ export class CastController {
         else resolve((result ?? {}) as CastMediaStatus);
       });
     }), "Chromecast no respondió al actualizar los modos de cola");
+  }
+
+  private receiverQueueModes(request: CastQueueRequest): CastQueueRequest {
+    // A truncated native queue must end instead of wrapping before the
+    // pending track. The renderer still applies repeat to the full context.
+    return this.queuePreparationBlocked && request.repeatMode === "all" ? { ...request, repeatMode: "off" } : request;
   }
 
   async command(command: "play" | "pause", origin = "unknown"): Promise<CastState> {
@@ -847,6 +904,7 @@ export class CastController {
     this.lastLoadedContent = undefined;
     this.queueAllowed = true;
     this.queueModeIntent = undefined;
+    this.queuePreparationBlocked = false;
 
     if (client && player && stopReceiver) {
       await new Promise<void>((resolve) => {
@@ -933,6 +991,7 @@ export class CastController {
       duration: this.state.duration,
       repeatMode: this.state.repeatMode,
       shuffle: this.state.shuffle,
+      stallRecovery: status.customData?.flacCastStallRecovery,
       queue: (status.items ?? []).map((item) => ({ itemId: item.itemId, trackId: item.media?.customData?.trackId }))
     };
     const diagnosticSignature = JSON.stringify(diagnostic);
@@ -959,7 +1018,9 @@ export class CastController {
       ?? (this.state.customReceiver ? undefined : reportedCastRepeatMode(status));
     const reportedShuffle = customModes?.shuffle
       ?? (this.state.customReceiver ? undefined : reportedCastShuffle(status));
-    const remoteRepeat = normalizeCastRepeatMode(reportedRepeat);
+    const reportedMode = normalizeCastRepeatMode(reportedRepeat);
+    const remoteRepeat = this.queuePreparationBlocked && reportedMode === "off" && this.state.repeatMode === "all"
+      ? undefined : reportedMode;
     const remoteShuffle = typeof reportedShuffle === "boolean"
       ? reportedShuffle
       : reportedRepeat === "REPEAT_ALL_AND_SHUFFLE" ? true : undefined;
@@ -969,8 +1030,12 @@ export class CastController {
       const completeReport = remoteRepeat !== undefined && remoteShuffle !== undefined;
       const matchesIntent = remoteRepeat === intent.repeatMode && remoteShuffle === intent.shuffle;
       if (completeReport && matchesIntent) {
-        this.queueModeIntent = undefined;
-        return { repeatMode: remoteRepeat, shuffle: remoteShuffle };
+        // Do not clear the local intent on the first matching acknowledgement.
+        // Cast can deliver an older MEDIA_STATUS immediately afterwards; if
+        // the guard is removed here that stale frame visibly turns the button
+        // back off even though the receiver accepted the change.
+        if (Date.now() >= intent.protectedUntil) this.queueModeIntent = undefined;
+        return { repeatMode: intent.repeatMode, shuffle: intent.shuffle };
       }
       if (completeReport && Date.now() >= intent.protectedUntil) {
         // A later, explicit receiver state represents a remote Google Home
@@ -1078,12 +1143,18 @@ export class CastController {
     deliveryMode: NonNullable<CastState["deliveryMode"]>,
     request: CastQueueRequest,
     startTime: number
-  ): Promise<boolean> {
+  ): Promise<QueueLoadResult> {
     const player = this.player;
     if (!player) return false;
     const items: Array<Record<string, unknown>> = [];
     let startIndex = -1;
-    tracks.forEach((track, index) => {
+    // Don't put unprepared incompatible items in the queue, or let Cast
+    // jump over them. The desktop still owns the complete playback plan.
+    const future = tracks.slice(currentIndex + 1);
+    this.queuePreparationBlocked = future.some((track) => track.castRequiresPreparation);
+    const modes = this.receiverQueueModes(request);
+    const playableTracks = [...tracks.slice(0, currentIndex + 1), ...castableFuture(future)];
+    playableTracks.forEach((track, index) => {
       const active = index === currentIndex;
       const contentId = active ? currentContentId : track.castUrl;
       if (!contentId) return;
@@ -1104,9 +1175,10 @@ export class CastController {
     });
     if (startIndex < 0 || items.length === 0) return false;
 
+    const requestedTrackId = tracks[currentIndex]!.id;
     const loadId = randomUUID();
     const loadStarted = performance.now();
-    const loadDiagnostic = { loadId, command: "QUEUE_LOAD", trackId: tracks[currentIndex]?.id,
+    const loadDiagnostic = { loadId, command: "QUEUE_LOAD", trackId: requestedTrackId,
       mediaId: diagnosticMediaId(currentContentId), deliveryMode, itemCount: items.length, startTime };
 
     this.state = {
@@ -1125,7 +1197,7 @@ export class CastController {
         player.queueLoad(items, {
           startIndex,
           currentTime: startTime,
-          repeatMode: castRepeatMode(request.repeatMode)
+          repeatMode: castRepeatMode(modes.repeatMode)
         }, (error, result) => {
           this.reportDiagnostic("cast-load-ack", { ...loadDiagnostic, elapsedMilliseconds: Math.round(performance.now() - loadStarted),
             outcome: error ? "error" : "acknowledged", playerState: result?.playerState });
@@ -1134,15 +1206,54 @@ export class CastController {
         });
       }), 8_000, "Chromecast did not accept the playback queue");
       if (this.player !== player) return false;
-      this.applyStatus(status);
+      if (status.playerState !== "PLAYING") this.applyStatus(status);
       if (status.playerState === "IDLE" && status.idleReason === "ERROR") return false;
-      const playing = status.playerState === "PLAYING" || await this.waitForPlaybackOutcome(player, 4_000);
-      const stable = playing && await this.confirmPlaybackStability(player, 1_200);
-      if (!stable || this.player !== player) return false;
+      let confirmedStatus = status;
+      let skipped = false;
+      const matchesRequestedTrack = (frame: CastMediaStatus): boolean | undefined => {
+        const currentItem = frame.currentItemId == null ? undefined
+          : frame.items?.find((item) => item.itemId === frame.currentItemId);
+        const trackId = frame.media?.customData?.trackId ?? currentItem?.media?.customData?.trackId;
+        const contentId = frame.media?.contentId ?? currentItem?.media?.contentId;
+        // A PLAYING acknowledgement can belong to a later item after Cast
+        // skips the requested track. The desktop's primed state isn't proof.
+        const matches = trackId != null ? trackId === requestedTrackId
+          : contentId != null ? contentId === currentContentId : undefined;
+        if (matches === false) {
+          this.reportDiagnostic("cast-queue-start-mismatch", {
+            ...loadDiagnostic, reportedTrackId: trackId, currentItemId: frame.currentItemId
+          });
+        }
+        return matches;
+      };
+      const playing = await this.waitForPlaybackOutcome(player, 4_000, {
+        initial: status,
+        matches: (frame) => {
+          const matches = matchesRequestedTrack(frame);
+          if (matches) confirmedStatus = frame;
+          if (matches === false) skipped = true;
+          return matches;
+        }
+      });
+      let requestedTrackFinished = false;
+      const stable = playing && await this.confirmPlaybackStability(player, 1_200, (frame) => {
+        const itemChanged = confirmedStatus.currentItemId != null && frame.currentItemId != null
+          && confirmedStatus.currentItemId !== frame.currentItemId;
+        if (frame.playerState === "IDLE" && frame.idleReason === "FINISHED" && !itemChanged
+          && matchesRequestedTrack(frame) !== false) {
+          requestedTrackFinished = true;
+        }
+        if (requestedTrackFinished) return false;
+        if (frame.playerState !== "PLAYING" && frame.playerState !== "BUFFERING") return false;
+        skipped = matchesRequestedTrack(frame) === false || itemChanged;
+        return skipped;
+      });
+      if (this.player !== player) return false;
+      if (!stable) return skipped ? "skipped" : false;
       this.lastLoadedContent = { contentId: currentContentId, contentType: currentContentType };
       this.state = { ...this.state, queueActive: true };
       if (this.state.customReceiver && this.state.shuffle !== request.shuffle) {
-        const modeStatus = await this.sendQueueModeUpdate(player, request, status);
+        const modeStatus = await this.sendQueueModeUpdate(player, modes, confirmedStatus);
         if (this.player !== player) return false;
         this.applyStatus(modeStatus);
         this.state = { ...this.state, queueActive: true };
@@ -1250,7 +1361,7 @@ export class CastController {
 
   private rememberDelivery(track: CastTrack, delivery: PreferredCastDelivery): void {
     const deviceId = this.state.deviceId;
-    if (!deviceId || !isFlac(track)) return;
+    if (!deviceId) return;
     let profile = this.receiverProfiles.get(deviceId);
     if (!profile) {
       profile = new Map();
@@ -1259,7 +1370,16 @@ export class CastController {
     profile.set(deliveryProfileKey(track), delivery);
   }
 
-  private waitForPlaybackOutcome(player: DefaultMediaReceiver, milliseconds: number): Promise<boolean> {
+  private learnedDelivery(track: CastTrack): PreferredCastDelivery | undefined {
+    const deviceId = this.state.deviceId;
+    return deviceId ? this.receiverProfiles.get(deviceId)?.get(deliveryProfileKey(track)) : undefined;
+  }
+
+  private waitForPlaybackOutcome(
+    player: DefaultMediaReceiver,
+    milliseconds: number,
+    queueStart?: { initial: CastMediaStatus; matches: (status: CastMediaStatus) => boolean | undefined }
+  ): Promise<boolean> {
     return new Promise((resolve) => {
       if (this.player !== player) {
         resolve(false);
@@ -1273,16 +1393,37 @@ export class CastController {
         player.removeListener("status", onStatus);
         resolve(result);
       };
-      const onStatus = (status: CastMediaStatus) => {
-        if (status.playerState === "PLAYING") finish(true);
-        else if (status.playerState === "IDLE" && status.idleReason === "ERROR") finish(false);
+      const observe = (status: CastMediaStatus, apply = false) => {
+        if (settled || this.player !== player) return;
+        if (status.playerState === "PLAYING") {
+          const matches = queueStart ? queueStart.matches(status) : true;
+          if (matches === undefined) return;
+          if (matches && apply) this.applyStatus(status);
+          finish(matches);
+        } else if (status.playerState === "IDLE" && status.idleReason === "ERROR") finish(false);
       };
-      const timer = setTimeout(() => finish(this.player === player && this.state.playerState === "PLAYING"), milliseconds);
+      const onStatus = (status: CastMediaStatus) => observe(status);
+      const timer = setTimeout(() =>
+        finish(!queueStart && this.player === player && this.state.playerState === "PLAYING"), milliseconds);
       player.on("status", onStatus);
+      if (queueStart) {
+        observe(queueStart.initial, true);
+        if (!settled) {
+          // A compact acknowledgement can omit the current media/queue item.
+          // Ask for a full snapshot while also listening for Cast broadcasts.
+          player.getStatus((error, status) => {
+            if (!error && status) observe(status, true);
+          });
+        }
+      }
     });
   }
 
-  private confirmPlaybackStability(player: DefaultMediaReceiver, milliseconds: number): Promise<boolean> {
+  private confirmPlaybackStability(
+    player: DefaultMediaReceiver,
+    milliseconds: number,
+    rejected?: (status: CastMediaStatus) => boolean
+  ): Promise<boolean> {
     return new Promise((resolve) => {
       if (this.player !== player) {
         resolve(false);
@@ -1297,7 +1438,7 @@ export class CastController {
         resolve(result);
       };
       const onStatus = (status: CastMediaStatus) => {
-        if (status.playerState === "IDLE" && status.idleReason === "ERROR") finish(false);
+        if ((status.playerState === "IDLE" && status.idleReason === "ERROR") || rejected?.(status)) finish(false);
       };
       const timer = setTimeout(() => {
         finish(this.player === player && (this.state.playerState !== "IDLE" || this.state.idleReason !== "ERROR"));
@@ -1318,7 +1459,13 @@ function isPositiveInteger(value: number | undefined): value is number {
 }
 
 function isFlac(track: CastTrack): boolean {
-  return track.fileExtension?.toLowerCase() === ".flac" || track.contentType?.toLowerCase().includes("flac") === true;
+  return track.fileExtension?.toLowerCase() === ".flac"
+    || (track.castOriginalContentType ?? track.contentType)?.toLowerCase().includes("flac") === true;
+}
+
+function isAiff(track: CastTrack): boolean {
+  const extension = track.fileExtension?.toLowerCase();
+  return extension === ".aif" || extension === ".aiff" || track.contentType?.toLowerCase() === "audio/aiff";
 }
 
 function compatibleSampleRate(sampleRate: number | undefined): number {
@@ -1327,11 +1474,13 @@ function compatibleSampleRate(sampleRate: number | undefined): number {
 }
 
 function deliveryProfileKey(track: CastTrack): string {
-  return `${track.fileExtension?.toLowerCase() ?? track.contentType?.toLowerCase() ?? "unknown"}:${track.bitsPerSample ?? 0}:${track.sampleRate ?? 0}`;
+  const format = isAiff(track) ? "aiff" : track.fileExtension?.toLowerCase() ?? track.contentType?.toLowerCase() ?? "unknown";
+  return `${format}:${track.bitsPerSample ?? 0}:${track.sampleRate ?? 0}`;
 }
 
 function directContentTypes(track: CastTrack): string[] {
   const primary = track.contentType || "application/octet-stream";
+  if (track.castDeliveryMode === "wav-lossless") return ["audio/wav", "audio/x-wav"];
   if (isFlac(track)) return ["audio/flac", "audio/x-flac"];
   if (primary === "audio/wav") return ["audio/wav", "audio/x-wav"];
   if (primary === "audio/opus") return ["audio/opus", "audio/ogg"];
@@ -1344,6 +1493,11 @@ function suggestedPreloadTime(track: CastTrack, futureIndex: number): number {
   if (futureIndex >= 5) return 0;
   const highBandwidth = (track.sampleRate ?? 0) > 48_000 || (track.bitrate ?? 0) > 2_000_000;
   return highBandwidth ? 20 : 12;
+}
+
+function castableFuture(tracks: CastTrack[]): CastTrack[] {
+  const blocked = tracks.findIndex((track) => track.castRequiresPreparation);
+  return (blocked < 0 ? tracks : tracks.slice(0, blocked)).filter((track) => Boolean(track.castUrl));
 }
 
 function createQueueCustomData(track: CastTrack, deliveryMode?: CastDeliveryMode): Record<string, unknown> {

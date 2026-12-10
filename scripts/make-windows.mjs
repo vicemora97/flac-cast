@@ -25,7 +25,8 @@ await installer.createWindowsInstaller({
   setupExe: setupFileName,
   setupIcon: join(projectRoot, "assets", "icon.ico"),
   title: "Flac Cast",
-  noMsi: true
+  noMsi: true,
+  noDelta: true
 });
 
 const checksumPath = await writeSha256(setupPath);

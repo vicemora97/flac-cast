@@ -12,6 +12,8 @@ Flac Cast is a local-first high-resolution audio player with Google Cast support
 
 Each artifact has a matching `.sha256` file. Verify the checksum before running the download.
 
+For Windows in-app updates, attach the unmodified `RELEASES` manifest and the matching `FlacCast-X.Y.Z-full.nupkg` from the same build. Users installing manually should download Setup.exe. The in-app checker offers only stable releases.
+
 ## Code signing policy
 
 Read the project's [Code signing policy](https://github.com/vicemora97/flac-cast/blob/main/docs/CODE_SIGNING_POLICY.md).

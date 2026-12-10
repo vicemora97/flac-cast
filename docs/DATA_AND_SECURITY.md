@@ -4,7 +4,7 @@
 
 Flac Cast reads music only from folders explicitly selected by the user. It does not crawl unrelated drives, upload audio, create an account, or send playback analytics.
 
-Internet access is used only after the user presses **Lyrics** for an uncached synchronized-lyrics lookup through LRCLIB, opens the official LRCGET contribution page after a missing match, or opens an external project page from **About**. Google Cast discovery and media transfer occur on the local network after the user opens or uses Cast controls. See the complete [privacy policy](../PRIVACY.md).
+Internet access is used for user-requested lyrics lookups, opening external pages, and checking for or downloading updates from GitHub through **Help → Check for updates**. Google Cast discovery and media transfer occur on the local network after the user opens or uses Cast controls. See the complete [privacy policy](../PRIVACY.md).
 
 ## Persistent data
 

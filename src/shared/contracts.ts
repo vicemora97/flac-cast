@@ -53,11 +53,15 @@ export type CastState = {
     order?: number;
   }>;
   queueActive?: boolean;
+  queuePreparationBlocked?: boolean;
 };
 
 export type CastDeliveryMode = "original" | "flac-original" | "flac-cached" | "flac-repacked" | "flac-compatible" | "wav-lossless";
 
 export type CastTrack = Pick<Track, "id" | "title" | "artist" | "album" | "albumArtist" | "trackNumber" | "discNumber" | "durationSeconds" | "sampleRate" | "bitsPerSample" | "bitrate" | "fileExtension" | "contentType" | "localUrl" | "castUrl" | "castArtworkUrl"> & {
+  castOriginalUrl?: string;
+  castOriginalContentType?: string;
+  castRequiresPreparation?: boolean;
   castDeliveryMode?: CastDeliveryMode;
   castDeliveryBits?: number;
   castDeliverySampleRate?: number;
@@ -104,6 +108,27 @@ export type MediaAccess = {
 };
 
 export type PlaybackCommand = "previous" | "toggle" | "next";
+
+export type ApplicationMenuCommand =
+  | "add-library"
+  | "refresh-library"
+  | "toggle-playback"
+  | "previous-track"
+  | "next-track"
+  | "toggle-shuffle"
+  | "cycle-repeat"
+  | "view-tracks"
+  | "view-albums"
+  | "view-artists"
+  | "view-playlists"
+  | "view-about"
+  | "show-libraries"
+  | "show-player-colors"
+  | "display-auto"
+  | "display-sdr"
+  | "display-hdr"
+  | "language-en"
+  | "language-es";
 
 export type TaskbarPlaybackState = {
   hasTrack: boolean;
@@ -165,6 +190,7 @@ export type HiresApi = {
   castSeek(seconds: number): Promise<CastState>;
   castVolume(level: number): Promise<CastState>;
   prewarmCastTracks(tracks: CastTrack[]): Promise<number>;
+  onCastConversionReady(listener: (deviceId: string) => void): () => void;
   prepareLocalTrack(track: CastTrack): Promise<string>;
   disconnectCast(): Promise<CastState>;
   getMediaAccess(): Promise<MediaAccess | undefined>;
@@ -172,6 +198,7 @@ export type HiresApi = {
   getLyrics(track: LyricsTrack): Promise<LyricsLookupResult>;
   setTaskbarPlaybackState(state: TaskbarPlaybackState): void;
   onTaskbarPlaybackCommand(listener: (command: PlaybackCommand) => void): () => void;
+  onApplicationMenuCommand(listener: (command: ApplicationMenuCommand) => void): () => void;
   getPlaylists(): Promise<Playlist[]>;
   createPlaylist(name: string): Promise<Playlist[]>;
   updatePlaylist(id: string, changes: { name?: string; artworkDataUrl?: string | null }): Promise<Playlist[]>;
