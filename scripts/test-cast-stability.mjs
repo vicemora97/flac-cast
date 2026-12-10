@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { get } from "node:http";
+import { EventEmitter } from "node:events";
 
 const root = process.env.FLAC_CAST_TEST_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(join(root, "package.json"));
@@ -22,6 +23,7 @@ async function load(relativePath) {
 const { CastController } = await load("src/main/cast-controller.ts");
 const { MediaServer } = await load("src/main/media-server.ts");
 const { LosslessTranscoder } = await load("src/main/lossless-transcoder.ts");
+const { installStallRecovery } = require(join(root, "docs/receiver-stall-recovery.js"));
 const track = (id) => ({ id, title: id, artist: "Test", castUrl: `http://localhost/${id}.mp3`,
   format: "MP3", durationSeconds: 120 });
 const item = (id, itemId) => ({ itemId, media: { customData: { trackId: id } } });
@@ -57,6 +59,7 @@ function receiver() {
   const controller = Object.create(CastController.prototype);
   Object.assign(controller, { player, state: { connected: true, queueActive: true, currentTrackId: "a" },
     queueMutation: Promise.resolve(), queueGeneration: 0, activeQueueGeneration: 0,
+    receiverProfiles: new Map(),
     reportDiagnostic: (event) => events.push(event), lastStatusDiagnosticSignature: "" });
   return { controller, player, status, events };
 }
@@ -121,6 +124,49 @@ test("automatic track transition during insertion stops the old queue update", a
   assert.equal(result.currentTrackId, "c");
   assert.ok(!events.includes("remove"));
   assert.ok(!events.includes("reorder"));
+});
+
+test("replaces only the future original when its compatible WAV becomes ready", async () => {
+  const { controller, status, events } = receiver();
+  status.items = [item("a", 1), { ...item("b", 2), media: { ...item("b", 2).media,
+    contentId: "http://localhost/b.aif" } }];
+  const wav = { ...track("b"), castUrl: "http://localhost/b.wav", fileExtension: ".aif", contentType: "audio/wav",
+    castDeliveryMode: "wav-lossless", castDeliveryBits: 16, castDeliverySampleRate: 48000 };
+  await controller.updateQueue({ ...request, tracks: [track("a"), wav] });
+  assert.deepEqual(status.items.map((entry) => entry.itemId), [1, 3]);
+  assert.equal(status.currentItemId, 1);
+  assert.equal(status.items[1].media.contentId, wav.castUrl);
+  assert.equal(status.items[1].media.contentType, "audio/wav");
+  assert.equal(status.items[1].media.customData.deliveryMode, "wav-lossless");
+  await controller.updateQueue({ ...request, tracks: [track("a"), wav] });
+  assert.equal(events.filter((event) => event === "insert").length, 1);
+  assert.equal(events.filter((event) => event === "remove").length, 1);
+});
+
+test("a native queue stops before an unprepared track instead of jumping past it", async () => {
+  const { controller, status } = receiver();
+  const pending = { ...track("b"), castRequiresPreparation: true };
+  await controller.updateQueue({ ...request, tracks: [track("a"), pending, track("c")] });
+  assert.deepEqual(status.items.map((entry) => entry.itemId), [1]);
+  assert.equal(status.currentItemId, 1);
+  assert.equal(controller.getState().queuePreparationBlocked, true);
+});
+
+test("a truncated native queue cannot wrap past a track waiting for preparation", async () => {
+  const { controller } = receiver();
+  const player = new EventEmitter();
+  controller.player = player;
+  controller.queueAllowed = true;
+  controller.state = { connected: true, deviceId: "speaker" };
+  player.queueLoad = (items, options, callback) => {
+    assert.equal(options.repeatMode, "REPEAT_OFF");
+    assert.deepEqual(items.map((entry) => entry.media.customData.trackId), ["a"]);
+    callback(null, { playerState: "PLAYING", media: items[0].media, repeatMode: "REPEAT_OFF" });
+  };
+  const result = await controller.castQueue({ ...request, repeatMode: "all",
+    tracks: [track("a"), { ...track("b"), castRequiresPreparation: true }, track("c")] });
+  assert.equal(result.queuePreparationBlocked, true);
+  assert.equal(result.repeatMode, "all");
 });
 
 test("queued requests cannot mutate a newer playback generation", async () => {
@@ -198,6 +244,182 @@ test("queue playback recovery restores the active track identity before retrying
   assert.equal(result.duration, 120);
 });
 
+test("an untried AIFF is sent alone and later tracks with its rejected profile go straight to WAV", async () => {
+  const { controller } = receiver();
+  const player = new EventEmitter();
+  const aiff = { ...track("a"), castUrl: "http://localhost/a.aiff", format: "AIFF", contentType: "audio/aiff" };
+  const wav = { ...track("b"), castUrl: "http://localhost/b.wav", format: "WAV", contentType: "audio/wav" };
+  const attempts = [];
+  const prepared = [];
+  controller.player = player;
+  controller.queueAllowed = true;
+  controller.state = { connected: true, deviceId: "tv", customReceiver: false };
+  assert.equal(controller.shouldPrewarmWav(aiff), true);
+  controller.recoverCurrentDevice = async () => false;
+  controller.createLosslessFallback = async (selected) => {
+    prepared.push(selected.id);
+    return "http://localhost/a-compat.wav";
+  };
+  player.queueLoad = () => assert.fail("AIFF must be sent alone on this receiver");
+  player.load = (media, _options, callback) => {
+    attempts.push(media.contentType);
+    callback(null, media.contentType === "audio/aiff"
+      ? { playerState: "IDLE", idleReason: "ERROR" }
+      : { playerState: "PLAYING" });
+  };
+
+  const result = await controller.castQueue({ ...request, tracks: [aiff, wav] });
+  assert.deepEqual(attempts, ["audio/aiff", "audio/wav"]);
+  assert.deepEqual(prepared, ["a"]);
+  assert.equal(result.currentTrackId, "a");
+  assert.equal(result.deliveryMode, "wav-lossless");
+  assert.equal(result.queueActive, false);
+  const nextAiff = { ...aiff, id: "c", castUrl: "http://localhost/c.aiff" };
+  assert.equal((await controller.castQueue({ ...request, tracks: [nextAiff, wav] })).currentTrackId, "c");
+  assert.deepEqual(attempts, ["audio/aiff", "audio/wav", "audio/wav"]);
+  assert.deepEqual(prepared, ["a", "c"]);
+  assert.equal(controller.queueAllowed, true);
+});
+
+test("AIFF that played as-is can use the native queue on that receiver", async () => {
+  const { controller } = receiver();
+  const player = new EventEmitter();
+  const aiff = { ...track("a"), fileExtension: ".aiff", contentType: "audio/aiff" };
+  controller.player = player;
+  controller.queueAllowed = true;
+  controller.state = { connected: true, deviceId: "tv" };
+  controller.tryDirectCandidates = async () => true;
+  const singleResult = await controller.castQueue({ ...request, tracks: [aiff, track("b")] });
+  assert.equal(singleResult.queueActive, false);
+  assert.equal(controller.shouldPrewarmWav(aiff), false);
+  player.queueLoad = (items, _options, callback) => callback(null, { playerState: "PLAYING", media: items[0].media });
+  const queueResult = await controller.castQueue({ ...request, tracks: [aiff, track("b")] });
+  assert.equal(queueResult.queueActive, true);
+});
+
+test("a selected prewarmed WAV starts directly in the native queue", async () => {
+  const { controller } = receiver();
+  const player = new EventEmitter();
+  controller.player = player;
+  controller.queueAllowed = true;
+  controller.state = { connected: true, deviceId: "speaker" };
+  controller.createLosslessFallback = async () => assert.fail("must reuse the prepared WAV");
+  const wav = { ...track("a"), fileExtension: ".aiff", castUrl: "http://localhost/a.wav", contentType: "audio/wav",
+    castOriginalUrl: "http://localhost/a.aiff", castOriginalContentType: "audio/aiff",
+    castDeliveryMode: "wav-lossless", castDeliveryBits: 16, castDeliverySampleRate: 48000 };
+  player.queueLoad = (items, _options, callback) => {
+    assert.equal(items[0].media.contentId, wav.castUrl);
+    assert.equal(items[0].media.contentType, "audio/wav");
+    callback(null, { playerState: "PLAYING", media: items[0].media });
+  };
+  const result = await controller.castQueue({ ...request, tracks: [wav, track("b")] });
+  assert.equal(result.queueActive, true);
+  assert.equal(result.deliveryMode, "wav-lossless");
+  assert.equal(result.deliverySampleRate, 48000);
+  assert.equal(controller.getPreferredPrewarmDelivery({ ...wav, fileExtension: ".aif", contentType: "audio/aiff" }), "wav");
+});
+
+test("a WAV fallback learned for a non-FLAC and non-AIFF format is receiver-specific", () => {
+  const { controller } = receiver();
+  const ogg = { ...track("a"), fileExtension: ".ogg", sampleRate: 48000 };
+  controller.state.deviceId = "speaker";
+  assert.equal(controller.shouldPrewarmWav(ogg), false);
+  controller.rememberDelivery(ogg, "wav");
+  assert.equal(controller.shouldPrewarmWav(ogg), true);
+  assert.equal(controller.canQueueOriginal(ogg), false);
+  assert.equal(controller.shouldPrewarmWav({ ...ogg, fileExtension: ".mp3" }), false);
+  controller.state.deviceId = "other";
+  assert.equal(controller.shouldPrewarmWav(ogg), false);
+  assert.equal(controller.canQueueOriginal(ogg), true);
+});
+
+test("a detected queue skip falls back without reconnecting or disabling healthy queues", async () => {
+  const { controller } = receiver();
+  const player = new EventEmitter();
+  const attempts = [];
+  const diagnostics = [];
+  controller.player = player;
+  controller.queueAllowed = true;
+  controller.state = { connected: true, deviceId: "tv", customReceiver: false };
+  controller.reportDiagnostic = (event, data) => diagnostics.push({ event, ...data });
+  controller.recoverCurrentDevice = () => assert.fail("a detected skip must not reconnect");
+  controller.createLosslessFallback = async (selected) => {
+    assert.equal(selected.id, "a");
+    return "http://localhost/a-compat.wav";
+  };
+  player.on("status", (status) => controller.applyStatus(status));
+  player.queueLoad = (items, options, callback) => {
+    attempts.push("queue");
+    const selected = items[options.startIndex].media;
+    player.emit("status", { playerState: "IDLE", idleReason: "ERROR", currentItemId: 41 });
+    const playing = { playerState: "PLAYING", currentItemId: 42,
+      items: [{ itemId: 41, media: selected }, { itemId: 42, media: items[1].media }] };
+    player.emit("status", playing);
+    callback(null, playing);
+  };
+  player.load = (media, _options, callback) => {
+    attempts.push(media.contentType);
+    callback(null, media.contentType === "audio/wav"
+      ? { playerState: "PLAYING" }
+      : { playerState: "IDLE", idleReason: "ERROR" });
+  };
+  const result = await controller.castQueue({ ...request, tracks: [
+    { ...track("a"), contentType: "audio/mpeg" }, { ...track("b"), contentType: "audio/wav" }
+  ] });
+  assert.deepEqual(attempts, ["queue", "audio/mpeg", "audio/wav"]);
+  assert.equal(result.currentTrackId, "a");
+  assert.equal(result.queueActive, false);
+  assert.equal(controller.queueAllowed, true);
+  assert.ok(diagnostics.some((entry) => entry.event === "cast-queue-start-mismatch" && entry.reportedTrackId === "b"));
+});
+
+test("QUEUE_LOAD verifies a compact acknowledgement using the receiver's current content URL", async () => {
+  const { controller } = receiver();
+  const player = new EventEmitter();
+  controller.player = player;
+  controller.queueAllowed = true;
+  let reads = 0;
+  player.queueLoad = (_items, _options, callback) => callback(null, { playerState: "PLAYING", currentItemId: 41 });
+  player.getStatus = (callback) => {
+    reads += 1;
+    callback(null, { playerState: "PLAYING", currentItemId: 41, media: { contentId: track("a").castUrl } });
+  };
+  const result = await controller.castQueue(request);
+  assert.equal(reads, 1);
+  assert.equal(result.currentTrackId, "a");
+  assert.equal(result.queueActive, true);
+});
+
+test("QUEUE_LOAD rejects a different item that starts during playback confirmation", async () => {
+  const { controller } = receiver();
+  const player = new EventEmitter();
+  controller.player = player;
+  player.on("status", (status) => controller.applyStatus(status));
+  player.queueLoad = (_items, _options, callback) => {
+    callback(null, { playerState: "PLAYING", currentItemId: 41, media: item("a", 41).media });
+    setImmediate(() => player.emit("status", { playerState: "PLAYING", currentItemId: 42 }));
+  };
+  assert.equal(await controller.tryQueueLoad(request.tracks, 0, track("a").castUrl, "audio/mpeg", "original", request, 0), "skipped");
+  assert.equal(controller.getState().queueActive, false);
+});
+
+test("QUEUE_LOAD allows a confirmed track to finish and advance naturally", async () => {
+  const { controller } = receiver();
+  const player = new EventEmitter();
+  controller.player = player;
+  player.on("status", (status) => controller.applyStatus(status));
+  player.queueLoad = (_items, _options, callback) => {
+    callback(null, { playerState: "PLAYING", currentItemId: 41, media: item("a", 41).media });
+    setImmediate(() => {
+      player.emit("status", { playerState: "IDLE", idleReason: "FINISHED", currentItemId: 41 });
+      player.emit("status", { playerState: "PLAYING", currentItemId: 42, media: item("b", 42).media });
+    });
+  };
+  assert.equal(await controller.tryQueueLoad(request.tracks, 0, track("a").castUrl, "audio/mpeg", "original", request, 0), true);
+  assert.equal(controller.getState().currentTrackId, "b");
+  assert.equal(controller.getState().queueActive, true);
+});
+
 test("a compact next-track status advances the retained queue current marker", () => {
   const { controller } = receiver();
   controller.state = {
@@ -229,17 +451,25 @@ test("stale custom receiver status cannot turn off a pending local queue mode ch
   assert.ok(controller.queueModeIntent);
 });
 
-test("custom receiver acknowledgement commits the latest local queue mode intent", () => {
+test("custom receiver acknowledgement stays protected from a later stale status", () => {
   const { controller } = receiver();
-  controller.state = { ...controller.state, customReceiver: true, repeatMode: "off", shuffle: false };
-  controller.queueModeIntent = { repeatMode: "off", shuffle: false, protectedUntil: Date.now() + 12_000 };
+  controller.state = { ...controller.state, customReceiver: true, repeatMode: "all", shuffle: true };
+  controller.queueModeIntent = { repeatMode: "all", shuffle: true, protectedUntil: Date.now() + 12_000 };
+  controller.applyStatus({
+    playerState: "PLAYING",
+    customData: { flacCastQueueModes: { repeatMode: "REPEAT_ALL", shuffle: true } }
+  });
+  assert.equal(controller.getState().repeatMode, "all");
+  assert.equal(controller.getState().shuffle, true);
+  assert.ok(controller.queueModeIntent);
+
   controller.applyStatus({
     playerState: "PLAYING",
     customData: { flacCastQueueModes: { repeatMode: "REPEAT_OFF", shuffle: false } }
   });
-  assert.equal(controller.getState().repeatMode, "off");
-  assert.equal(controller.getState().shuffle, false);
-  assert.equal(controller.queueModeIntent, undefined);
+  assert.equal(controller.getState().repeatMode, "all");
+  assert.equal(controller.getState().shuffle, true);
+  assert.ok(controller.queueModeIntent);
 });
 
 test("a later explicit Google Home queue mode change replaces an unconfirmed local intent", () => {
@@ -339,10 +569,64 @@ test("a stale seek callback cannot overwrite a replacement Cast session", async 
   assert.ok(!events.some((entry) => entry.event === "cast-seek-ack"));
 });
 
-test("HTTP supports ranges, full-response multi-range fallback and interrupted-transfer diagnostics", async () => {
+test("receiver stall recovery seeks once, preserves pause and resets for new media", () => {
+  const EventType = {
+    PLAYER_LOAD_COMPLETE: "load-complete",
+    TIME_UPDATE: "time-update",
+    PLAYING: "playing",
+    PAUSE: "pause"
+  };
+  const listeners = new Map();
+  const seeks = [];
+  const recoveries = [];
+  let clock = 0;
+  let position = 0;
+  let state = "PLAYING";
+  let timer;
+  const playerManager = {
+    addEventListener(type, listener) { listeners.set(type, listener); },
+    getRawCurrentTimeSec() { return position; },
+    getPlayerState() { return state; },
+    getDurationSec() { return 240; },
+    getMediaInformation() { return { contentId: "track" }; },
+    seek(target) { seeks.push(target); }
+  };
+  const recovery = installStallRecovery(playerManager, EventType, {
+    now: () => clock,
+    setInterval: (callback) => { timer = callback; return 1; },
+    clearInterval: () => undefined,
+    onRecovery: (details) => recoveries.push(details)
+  });
+
+  listeners.get(EventType.PLAYER_LOAD_COMPLETE)();
+  clock = 1000;
+  position = 2;
+  listeners.get(EventType.TIME_UPDATE)();
+  clock = 9000;
+  timer();
+  assert.deepEqual(seeks, [1.75]);
+  assert.equal(recoveries.length, 1);
+
+  clock = 20000;
+  timer();
+  assert.equal(seeks.length, 1, "a stalled item is recovered at most once");
+
+  position = 20;
+  listeners.get(EventType.PLAYER_LOAD_COMPLETE)();
+  clock = 21000;
+  position = 21;
+  listeners.get(EventType.TIME_UPDATE)();
+  state = "PAUSED";
+  clock = 30000;
+  timer();
+  assert.equal(seeks.length, 1, "a deliberate pause is never recovered");
+  recovery.dispose();
+});
+
+test("HTTP serves complete open ranges, supports suffixes and reports interrupted transfers", async () => {
   const folder = await mkdtemp(join(tmpdir(), "flac-cast-http-test-"));
   const file = join(folder, "sample.flac");
-  const data = Buffer.alloc(8 * 1024 * 1024, 7);
+  const data = Buffer.alloc(20 * 1024 * 1024, 7);
   await writeFile(file, data);
   const events = [];
   const server = new MediaServer((event, payload) => events.push({ event, ...payload }));
@@ -356,6 +640,10 @@ test("HTTP supports ranges, full-response multi-range fallback and interrupted-t
     response = await fetch(localUrl, { headers: { Range: "bytes=-3" } });
     assert.equal(response.status, 206);
     assert.equal((await response.arrayBuffer()).byteLength, 3);
+    response = await fetch(localUrl, { headers: { Range: "bytes=1024-" } });
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get("content-range"), `bytes 1024-${data.length - 1}/${data.length}`);
+    assert.equal((await response.arrayBuffer()).byteLength, data.length - 1024);
     response = await fetch(localUrl, { headers: { Range: "bytes=0-2,5-7" } });
     assert.equal(response.status, 200);
     assert.equal((await response.arrayBuffer()).byteLength, data.length);
@@ -470,6 +758,34 @@ test("eviction protects active, leased and upcoming files, skips temporary outpu
     release(); release();
     assert.equal(cache.heldFiles.size, 0);
   } finally { await rm(folder, {recursive:true,force:true}); }
+});
+
+test("prewarming a 32-bit 96 kHz AIFF shares the conversion with playback and reuses the WAV", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "flac-cast-aiff-prewarm-"));
+  const source = join(folder, "sample.aiff");
+  const directory = join(folder, "cache");
+  const cache = new LosslessTranscoder();
+  cache.cacheFolder = directory;
+  try {
+    const ffmpeg = require("ffmpeg-static");
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-ar", "96000", "-c:a", "pcm_s32be", source], { windowsHide: true });
+    let conversions = 0;
+    const convert = cache.convertToWav.bind(cache);
+    cache.convertToWav = (...args) => { conversions += 1; return convert(...args); };
+    const [prewarmed, selected] = await Promise.all([
+      cache.toWav(source, 16, 96000, 48000), cache.toWav(source, 16, 96000, 48000)
+    ]);
+    assert.equal(selected, prewarmed);
+    assert.equal(await cache.toWav(source, 16, 96000, 48000), prewarmed);
+    assert.equal(conversions, 1);
+    const wav = await readFile(prewarmed);
+    assert.equal(wav.toString("ascii", 8, 12), "WAVE");
+    assert.equal(wav.readUInt32LE(24), 48000);
+    assert.equal(wav.readUInt16LE(34), 16);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
 });
 
 test("an evicted immutable HTTP entry returns 404 before audio headers rather than a false 206", async () => {

@@ -168,6 +168,8 @@ let lastCastPrewarmSignature = "";
 let castQueueSyncTimer: ReturnType<typeof setTimeout> | undefined;
 let lastCastQueueSignature = "";
 let castQueueModeSyncCount = 0;
+let castQueueLoadsInFlight = 0;
+let castQueueLoadRevision = 0;
 let castRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 let castRefreshInFlight = false;
 let castAutoRecoveryKey = "";
@@ -470,6 +472,11 @@ window.hires.onTaskbarPlaybackCommand((command) => {
   else void togglePlayback("windows-media-control");
 });
 window.hires.onApplicationMenuCommand(handleApplicationMenuCommand);
+window.hires.onCastConversionReady((deviceId) => {
+  if (!currentCastState.connected || currentCastState.deviceId !== deviceId || currentCastState.queueActive !== true) return;
+  lastCastQueueSignature = "";
+  scheduleCastQueueSync();
+});
 updateQueueButtons();
 updateRangeProgress(localVolume, 1, 1);
 castButton.addEventListener("click", () => {
@@ -681,11 +688,15 @@ async function refreshLibraryManually(): Promise<void> {
   try {
     const result = await window.hires.refreshLibrary();
     if (operation !== libraryOperation) return;
-    const detailOpen = trackList.classList.contains("album-detail")
-      || trackList.classList.contains("artist-detail")
-      || trackList.classList.contains("playlist-detail");
-    if (detailOpen) updateLibraryState(result);
-    else applyLibraryResult(result, getCurrentView());
+    // A full refresh still verifies the NAS, but an unchanged index does not
+    // need to rebuild hundreds of DOM rows or replace the active track graph.
+    if (result.changed !== false) {
+      const detailOpen = trackList.classList.contains("album-detail")
+        || trackList.classList.contains("artist-detail")
+        || trackList.classList.contains("playlist-detail");
+      if (detailOpen) updateLibraryState(result);
+      else applyLibraryResult(result, getCurrentView());
+    }
     if (result.cacheUsed) {
       const unavailable = result.unavailableFolders?.length ?? 0;
       countLabel.textContent = `${formatTrackCount(result.tracks.length)} · ${formatOfflineFolderCount(unavailable)}`;
@@ -734,6 +745,10 @@ async function initializeLibrary(): Promise<void> {
       const unavailable = refreshed.unavailableFolders?.length ?? 0;
       countLabel.textContent = `${formatTrackCount(refreshed.tracks.length)} · ${formatOfflineFolderCount(unavailable)}`;
       folderLabel.title = t("cachedIndex");
+      return;
+    }
+    if (refreshed.changed === false) {
+      countLabel.textContent = formatTrackCount(refreshed.tracks.length);
       return;
     }
     if (sameLibrary(libraryTracks, refreshed.tracks)) {
@@ -2347,6 +2362,8 @@ async function castCurrentQueue(startTimeSeconds = 0): Promise<CastState> {
   });
   const signature = castQueueSignature();
   lastCastQueueSignature = signature;
+  castQueueLoadsInFlight += 1;
+  castQueueLoadRevision += 1;
   try {
     return await window.hires.castQueue({
       tracks: plan.tracks,
@@ -2358,6 +2375,9 @@ async function castCurrentQueue(startTimeSeconds = 0): Promise<CastState> {
   } catch (error) {
     if (lastCastQueueSignature === signature) lastCastQueueSignature = "";
     throw error;
+  } finally {
+    castQueueLoadsInFlight -= 1;
+    castQueueLoadRevision += 1;
   }
 }
 
@@ -2535,8 +2555,21 @@ async function refreshCastState(render = true): Promise<void> {
   try {
     const refreshVolume = render && Date.now() - lastCastVolumeRefreshAt >= 5_000;
     const previousCastState = currentCastState;
-    currentCastState = await window.hires.getCastState(refreshVolume);
+    const loadRevision = castQueueLoadRevision;
+    const state = await window.hires.getCastState(refreshVolume);
     if (refreshVolume) lastCastVolumeRefreshAt = Date.now();
+    if (loadRevision !== castQueueLoadRevision) return;
+    if (castQueueLoadsInFlight > 0) {
+      // The load may still fall back to the requested track. Don't adopt a
+      // skipped item or start parallel recovery using a transient status.
+      if (render && state.connected && state.playerState === "BUFFERING"
+        && state.currentTrackId === selectedTrack?.id) {
+        currentCastState = state;
+        renderCastState();
+      }
+      return;
+    }
+    currentCastState = state;
     observePendingCastSeek(currentCastState);
     if (currentCastState.connected && currentCastState.playerState === "PAUSED"
       && previousCastState.playerState !== "PAUSED" && castPlaybackIntent !== "pause") {
@@ -2616,9 +2649,12 @@ async function refreshCastState(render = true): Promise<void> {
     // starts that item twice: once from the receiver and once from the renderer.
     // Only the single-item compatibility pipeline needs desktop auto-advance.
     const receiverOwnsAutoAdvance = currentCastState.queueActive === true;
-    if (receiverOwnsAutoAdvance && (finished || bufferingAtEnd) && terminalStateBelongsToSelectedTrack && selectedTrack && !trackChangeInProgress && autoAdvancedTrackId !== selectedTrack.id) {
+    const stoppedAtPreparationBoundary = currentCastState.queuePreparationBlocked === true
+      && currentCastState.playerState === "IDLE" && currentCastState.idleReason === "FINISHED"
+      && castQueueCurrentIndex(currentCastState.queueItems ?? [], selectedTrack?.id ?? "") === (currentCastState.queueItems?.length ?? 0) - 1;
+    if (receiverOwnsAutoAdvance && !stoppedAtPreparationBoundary && (finished || bufferingAtEnd) && terminalStateBelongsToSelectedTrack && selectedTrack && !trackChangeInProgress && autoAdvancedTrackId !== selectedTrack.id) {
       scheduleCastQueueAdvanceWatchdog(selectedTrack.id);
-    } else if (!receiverOwnsAutoAdvance && finished && terminalStateBelongsToSelectedTrack && selectedTrack && !trackChangeInProgress && autoAdvancedTrackId !== selectedTrack.id) {
+    } else if ((!receiverOwnsAutoAdvance || stoppedAtPreparationBoundary) && finished && terminalStateBelongsToSelectedTrack && selectedTrack && !trackChangeInProgress && autoAdvancedTrackId !== selectedTrack.id) {
       cancelCastQueueAdvanceWatchdog();
       autoAdvancedTrackId = selectedTrack.id;
       void playNext(true, "cast-terminal");
@@ -3680,19 +3716,21 @@ function handleKeyboardShortcut(event: KeyboardEvent): void {
 }
 
 function scheduleCastPrewarm(): void {
-  if (castPrewarmTimer) clearTimeout(castPrewarmTimer);
-  castPrewarmTimer = undefined;
   if (!currentCastState.connected || currentCastState.deliveryPhase !== "playing") {
+    if (castPrewarmTimer) {
+      clearTimeout(castPrewarmTimer);
+      castPrewarmTimer = undefined;
+      lastCastPrewarmSignature = "";
+    }
     if (!currentCastState.connected) lastCastPrewarmSignature = "";
     return;
   }
-  const upcoming = [
-    ...manualQueue,
-    ...playbackQueue.slice(Math.max(0, queueIndex + 1))
-  ].slice(0, 5);
-  if (upcoming.length === 0) return;
-  const signature = `${currentCastState.deviceId ?? "cast"}:${upcoming.map((track) => track.id).join("|")}`;
+  const plan = buildCastQueuePlan();
+  const upcoming = plan.tracks.slice(plan.currentIndex + 1, plan.currentIndex + 6);
+  const signature = `${currentCastState.deviceId ?? "cast"}:${currentCastState.deliveryMode ?? ""}:${upcoming.map((track) => track.id).join("|")}`;
   if (signature === lastCastPrewarmSignature) return;
+  if (castPrewarmTimer) clearTimeout(castPrewarmTimer);
+  castPrewarmTimer = undefined;
   lastCastPrewarmSignature = signature;
   const generation = castSessionGeneration;
   castPrewarmTimer = setTimeout(() => {

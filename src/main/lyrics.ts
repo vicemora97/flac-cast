@@ -13,7 +13,7 @@ const MAXIMUM_RETRY_DELAY = 8_000;
 const TRANSIENT_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 const MINIMUM_CANDIDATE_SCORE = 140;
 
-type FoundEntry = { status: "found"; fetchedAt: number; lyrics: SyncedLyrics };
+type FoundEntry = { status: "found"; fetchedAt: number; lyrics: SyncedLyrics; lrc?: string };
 type MissingEntry = { status: "missing"; fetchedAt: number };
 type InstrumentalEntry = { status: "instrumental"; fetchedAt: number };
 type CacheEntry = FoundEntry | MissingEntry | InstrumentalEntry;
@@ -31,29 +31,44 @@ type LrclibResponse = {
 export class LyricsService {
   private readonly cachePath: string;
   private readonly temporaryCachePath: string;
+  private readonly lyricsFolder: string;
   private readonly userAgent: string;
   private cache?: LyricsCache;
   private requestQueue: Promise<void> = Promise.resolve();
   private writeQueue: Promise<void> = Promise.resolve();
+  private lyricsWriteQueue: Promise<void> = Promise.resolve();
   private lastRequestAt = 0;
   private blockedUntil = 0;
+  private saveLyricsLocally = true;
 
   constructor(userDataFolder: string, appVersion: string) {
     this.cachePath = join(userDataFolder, "lyrics-cache.json");
     this.temporaryCachePath = join(userDataFolder, "lyrics-cache.tmp.json");
+    this.lyricsFolder = join(userDataFolder, "lyrics");
     this.userAgent = `Flac Cast/${appVersion} (https://github.com/vicemora97/flac-cast)`;
+  }
+
+  setSaveLyricsLocally(enabled: boolean): void {
+    this.saveLyricsLocally = enabled;
+  }
+
+  async ensureLyricsFolder(): Promise<string> {
+    await mkdir(this.lyricsFolder, { recursive: true });
+    return this.lyricsFolder;
   }
 
   async getSyncedLyrics(track: LyricsTrack): Promise<LyricsLookupResult> {
     const duration = Math.round(track.durationSeconds ?? 0);
     if (!track.title.trim() || !track.artist.trim()) return { status: "missing" };
     const key = createTrackKey(track, duration);
-    const cached = await this.getCached(key);
+    const local = await this.getLocalLyrics(key, track);
+    if (local) return { status: "found", lyrics: local };
+    const cached = await this.getCached(key, track);
     if (cached !== "expired") return cached;
 
     let result: LyricsLookupResult = { status: "missing" };
     const operation = this.requestQueue.catch(() => undefined).then(async () => {
-      const secondLook = await this.getCached(key);
+      const secondLook = await this.getCached(key, track);
       if (secondLook !== "expired") {
         result = secondLook;
         return;
@@ -134,7 +149,9 @@ export class LyricsService {
       artistName: typeof payload.artistName === "string" ? payload.artistName : track.artist,
       lines
     };
-    await this.remember(key, { status: "found", fetchedAt: Date.now(), lyrics });
+    const lrc = typeof payload.syncedLyrics === "string" ? normalizeLyricsFile(payload.syncedLyrics) : undefined;
+    await this.remember(key, { status: "found", fetchedAt: Date.now(), lyrics, lrc });
+    await this.persistLyricsFile(key, track, lyrics, lrc);
     return { status: "found", lyrics };
   }
 
@@ -171,7 +188,7 @@ export class LyricsService {
     throw lastError instanceof Error ? lastError : new Error("No se pudo consultar LRCLIB.");
   }
 
-  private async getCached(key: string): Promise<LyricsLookupResult | "expired"> {
+  private async getCached(key: string, track: LyricsTrack): Promise<LyricsLookupResult | "expired"> {
     const cache = await this.readCache();
     const entry = cache.entries[key];
     if (!entry) return "expired";
@@ -181,8 +198,47 @@ export class LyricsService {
         ? INSTRUMENTAL_TTL
         : MISSING_TTL;
     if (Date.now() - entry.fetchedAt > ttl) return "expired";
-    if (entry.status === "found") return { status: "found", lyrics: entry.lyrics };
+    if (entry.status === "found") {
+      await this.persistLyricsFile(key, track, {
+        ...entry.lyrics,
+        trackName: entry.lyrics.trackName || track.title,
+        artistName: entry.lyrics.artistName || track.artist
+      }, entry.lrc);
+      return { status: "found", lyrics: entry.lyrics };
+    }
     return { status: entry.status };
+  }
+
+  private async getLocalLyrics(key: string, track: LyricsTrack): Promise<SyncedLyrics | undefined> {
+    const filePath = join(this.lyricsFolder, createLyricsFileName(key, track.artist, track.title));
+    try {
+      const lines = parseLrc(await readFile(filePath, "utf8"));
+      if (lines.length === 0) return undefined;
+      return { source: "LRCLIB", trackName: track.title, artistName: track.artist, lines };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async persistLyricsFile(key: string, track: LyricsTrack, lyrics: SyncedLyrics, originalLrc?: string): Promise<void> {
+    if (!this.saveLyricsLocally) return;
+    const contents = normalizeLyricsFile(originalLrc ?? formatLyricsFile(lyrics));
+    const fileName = createLyricsFileName(key, track.artist, track.title);
+    this.lyricsWriteQueue = this.lyricsWriteQueue.catch(() => undefined).then(async () => {
+      if (!this.saveLyricsLocally) return;
+      await mkdir(this.lyricsFolder, { recursive: true });
+      const filePath = join(this.lyricsFolder, fileName);
+      const current = await readFile(filePath, "utf8").catch(() => undefined);
+      if (current === contents) return;
+      const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
+      await writeFile(temporaryPath, contents, "utf8");
+      await rename(temporaryPath, filePath);
+    });
+    try {
+      await this.lyricsWriteQueue;
+    } catch (error) {
+      console.warn("No se pudo guardar la letra sincronizada localmente", error);
+    }
   }
 
   private async remember(key: string, entry: CacheEntry): Promise<void> {
@@ -221,6 +277,33 @@ export class LyricsService {
     this.cache = { version: 5, entries: {} };
     return this.cache;
   }
+}
+
+function createLyricsFileName(key: string, artist: string, title: string): string {
+  const readable = `${artist} - ${title}`
+    .normalize("NFKC")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/[. ]+$/g, "")
+    .trim()
+    .slice(0, 140) || "Lyrics";
+  return `${readable} [${key.slice(0, 8)}].lrc`;
+}
+
+function formatLyricsFile(lyrics: SyncedLyrics): string {
+  const header = [`[ar:${lyrics.artistName}]`, `[ti:${lyrics.trackName}]`, "[re:Flac Cast / LRCLIB]", ""];
+  const lines = lyrics.lines.map((line) => {
+    const totalCentiseconds = Math.max(0, Math.round(line.startTime * 100));
+    const minutes = Math.floor(totalCentiseconds / 6000);
+    const seconds = Math.floor((totalCentiseconds % 6000) / 100);
+    const centiseconds = totalCentiseconds % 100;
+    return `[${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(centiseconds).padStart(2, "0")}]${line.text}`;
+  });
+  return [...header, ...lines].join("\n");
+}
+
+function normalizeLyricsFile(value: string): string {
+  return `${value.replace(/\r\n?/g, "\n").trimEnd()}\n`;
 }
 
 function parseResponseLines(payload: LrclibResponse | undefined): LyricsLine[] {

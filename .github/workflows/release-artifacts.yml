@@ -28,6 +28,8 @@ jobs:
             path: |
               out/make/squirrel.windows/x64/Flac-Cast-Windows-x64-Setup.exe
               out/make/squirrel.windows/x64/Flac-Cast-Windows-x64-Setup.exe.sha256
+              out/make/squirrel.windows/x64/RELEASES
+              out/make/squirrel.windows/x64/FlacCast-*-full.nupkg
           - label: macOS arm64
             os: macos-14
             command: make:mac
@@ -61,6 +63,9 @@ jobs:
 
       - name: Type-check
         run: npm run check
+
+      - name: Test update discovery
+        run: npm run test:release-updater
 
       - name: Build native artifact
         run: npm run ${{ matrix.command }}

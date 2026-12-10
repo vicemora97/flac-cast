@@ -35,6 +35,12 @@ Expected files:
 
 - `out/make/squirrel.windows/x64/Flac-Cast-Windows-x64-Setup.exe`
 - `out/make/squirrel.windows/x64/Flac-Cast-Windows-x64-Setup.exe.sha256`
+- `out/make/squirrel.windows/x64/RELEASES`
+- `out/make/squirrel.windows/x64/FlacCast-X.Y.Z-full.nupkg`
+
+For in-app updates, attach `RELEASES` and the matching full package **as separate assets on the same stable GitHub release**, in addition to the installer. Do not rename them or edit the manifest; it identifies the package and its checksum. The app pins the update feed to the discovered tag and ignores drafts and prereleases. If publishing a signed release, verify the signature of the binaries **inside** the update package too; signing only the outer Setup executable does not sign the update payload.
+
+Before advertising in-app updates, test with two different installed builds in a disposable Windows environment: decline preparation, prepare the newer release, verify playback is not interrupted until restart, then restart and verify the version and existing library/settings. A portable build and a release missing either update asset must offer the official release page instead. macOS and Linux use the release-page flow for now.
 
 ### macOS Apple silicon
 

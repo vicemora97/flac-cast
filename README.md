@@ -124,4 +124,4 @@ Local playback uses Chromium's normal operating-system audio path, so it is not 
 
 ## Project status
 
-Flac Cast is under active development. Versioned prereleases are suitable for private testing and collaboration, but the project does not yet provide automatic updates, signed/notarized artifacts, or a stable public API.
+Flac Cast is under active development. **Help → Check for updates** queries GitHub on demand. Windows x64 installations can prepare a newer stable release in place when its Squirrel update assets are published; portable Windows, macOS, and Linux builds open the official download page instead. The first build that includes this menu must be installed manually. See the [release guide](docs/RELEASE.md) for packaging and signing details.

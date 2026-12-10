@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, shell, Tray } from "electron";
+import { app, autoUpdater, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, shell, Tray } from "electron";
 import squirrelStartup = require("electron-squirrel-startup");
 import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -18,6 +18,7 @@ import { LosslessTranscoder } from "./lossless-transcoder.js";
 import { LyricsService } from "./lyrics.js";
 import { AudioEnvelopeService } from "./audio-envelope.js";
 import { PreferencesStore } from "./preferences.js";
+import { checkLatestRelease, releasesPage } from "./release-updater.js";
 import type { ApplicationMenuCommand, CastDeliveryMode, CastQueueRequest, CastTrack, LibraryResult, PlaybackCommand, TaskbarPlaybackState } from "../shared/contracts.js";
 
 if (squirrelStartup) app.quit();
@@ -57,6 +58,7 @@ let libraryManager: LibraryManager;
 let libraryWatcher: LibraryWatcher;
 let libraryActivityCount = 0;
 let castPrewarmGeneration = 0;
+let castPrewarmWork = Promise.resolve();
 let preparedCastDeviceId: string | undefined;
 const preparedCastTracks = new Map<string, {
   sourcePath: string;
@@ -420,6 +422,100 @@ function resolveSquirrelUpdateExe(): string | undefined {
   return existsSync(updateExe) ? updateExe : undefined;
 }
 
+let checkingForUpdates = false;
+let downloadedUpdate: { version: string; page: string } | undefined;
+
+async function checkForApplicationUpdates(): Promise<void> {
+  if (checkingForUpdates) return;
+  checkingForUpdates = true;
+  const es = appLanguage === "es";
+  const title = es ? "Actualizaciones de Flac Cast" : "Flac Cast updates";
+  const show = (options: Omit<Electron.MessageBoxOptions, "title">) => {
+    const window = BrowserWindow.getFocusedWindow();
+    return window ? dialog.showMessageBox(window, { title, ...options }) : dialog.showMessageBox({ title, ...options });
+  };
+  const cancel = es ? "Ahora no" : "Not now";
+  const viewRelease = es ? "Ver descarga oficial" : "View official download";
+  let releasePage = releasesPage;
+  try {
+    if (!downloadedUpdate) {
+      const release = await checkLatestRelease(app.getVersion());
+      if (release.kind === "current") {
+        await show({ type: "info", message: es ? "No hay una versión estable más reciente." : "No newer stable version is available." });
+        return;
+      }
+      releasePage = release.page;
+      const feed = process.arch === "x64" && resolveSquirrelUpdateExe()
+        && !process.argv.includes("--squirrel-firstrun") ? release.windowsFeed : undefined;
+      const { response } = await show({
+        type: "info",
+        message: es ? `Flac Cast ${release.version} está disponible.` : `Flac Cast ${release.version} is available.`,
+        buttons: feed ? [cancel, es ? "Preparar actualización" : "Prepare update", viewRelease] : [cancel, viewRelease],
+        defaultId: 0, cancelId: 0
+      });
+      if (response === 0) return;
+      if (!feed || response === 2) {
+        await shell.openExternal(releasePage);
+        return;
+      }
+      installApplicationMenu();
+      await downloadWindowsUpdate(feed);
+      downloadedUpdate = { version: release.version, page: release.page };
+    }
+    releasePage = downloadedUpdate.page;
+    const { response } = await show({
+      type: "info",
+      message: es ? `Flac Cast ${downloadedUpdate.version} está listo.` : `Flac Cast ${downloadedUpdate.version} is ready.`,
+      detail: es
+        ? "Se usará al volver a abrir Flac Cast. Reiniciar ahora interrumpe la reproducción."
+        : "It will be used the next time Flac Cast starts. Restarting now interrupts playback.",
+      buttons: [cancel, es ? "Reiniciar ahora" : "Restart now"],
+      defaultId: 0, cancelId: 0
+    });
+    if (response === 1) {
+      // Squirrel closes windows before Electron emits before-quit.
+      isQuitting = true;
+      try { autoUpdater.quitAndInstall(); }
+      catch (error) { isQuitting = false; throw error; }
+    }
+  } catch (error) {
+    console.warn("[updates]", error);
+    const { response } = await show({
+      type: "warning",
+      message: es ? "No se pudo completar la actualización." : "Could not complete the update.",
+      buttons: [cancel, viewRelease], defaultId: 0, cancelId: 0
+    });
+    if (response === 1) await shell.openExternal(releasePage).catch((openError) => console.warn("[updates]", openError));
+  } finally {
+    checkingForUpdates = false;
+    installApplicationMenu();
+  }
+}
+
+function downloadWindowsUpdate(feed: string): Promise<void> {
+  return new Promise((resolveDownload, reject) => {
+    const finish = (error?: Error) => {
+      autoUpdater.off("update-downloaded", downloaded);
+      autoUpdater.off("update-not-available", unavailable);
+      autoUpdater.off("error", failed);
+      if (error) reject(error);
+      else resolveDownload();
+    };
+    const downloaded = () => finish();
+    const unavailable = () => finish(new Error("Squirrel found no applicable package"));
+    const failed = (error: Error) => finish(error);
+    autoUpdater.once("update-downloaded", downloaded);
+    autoUpdater.once("update-not-available", unavailable);
+    autoUpdater.once("error", failed);
+    try {
+      autoUpdater.setFeedURL({ url: feed });
+      autoUpdater.checkForUpdates();
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
+
 ipcMain.handle("app:open-project-page", async (_event, page: "license" | "privacy" | "code-signing"): Promise<boolean> => {
   const projectPages = {
     license: "https://github.com/vicemora97/flac-cast/blob/main/LICENSE",
@@ -539,7 +635,10 @@ ipcMain.on("cast:diagnostic", (_event, event: string, data?: Record<string, unkn
   castDiagnostics.record("renderer", String(event).slice(0, 80), data && typeof data === "object" ? data : {});
 });
 ipcMain.handle("cast:connect", async (_event, deviceId: string) => {
-  if (preparedCastDeviceId !== deviceId) preparedCastTracks.clear();
+  if (preparedCastDeviceId !== deviceId) {
+    castPrewarmGeneration += 1;
+    preparedCastTracks.clear();
+  }
   const state = await castController.connect(deviceId);
   preparedCastDeviceId = deviceId;
   return state;
@@ -553,63 +652,78 @@ ipcMain.handle("cast:queue", (_event, request: CastQueueRequest) => {
   upcomingCastTrackIds = request.tracks.slice(request.currentIndex + 1, request.currentIndex + 6).map((track) => track.id);
   protectUpcomingCastFiles();
   const receiverHost = castController.getReceiverHost();
-  const tracks = request.tracks.map((track, index) => routeCastTrack(track, receiverHost, index !== request.currentIndex));
+  const tracks = request.tracks.map((track, index) =>
+    routeCastTrack(track, receiverHost, index === request.currentIndex ? "selected" : index > request.currentIndex ? "future" : false));
   return castController.castQueue({ ...request, tracks });
 });
 ipcMain.handle("cast:queue-update", (_event, request: CastQueueRequest) => {
   upcomingCastTrackIds = request.tracks.slice(request.currentIndex + 1, request.currentIndex + 6).map((track) => track.id);
   protectUpcomingCastFiles();
   const receiverHost = castController.getReceiverHost();
-  const tracks = request.tracks.map((track, index) => routeCastTrack(track, receiverHost, index !== request.currentIndex));
+  const tracks = request.tracks.map((track, index) => routeCastTrack(track, receiverHost, index > request.currentIndex ? "future" : false));
   return castController.updateQueue({ ...request, tracks });
 });
 ipcMain.handle("cast:queue-modes", (_event, request: CastQueueRequest) => {
+  upcomingCastTrackIds = request.tracks.slice(request.currentIndex + 1, request.currentIndex + 6).map((track) => track.id);
+  protectUpcomingCastFiles();
   const receiverHost = castController.getReceiverHost();
-  const tracks = request.tracks.map((track, index) => routeCastTrack(track, receiverHost, index !== request.currentIndex));
+  const tracks = request.tracks.map((track, index) => routeCastTrack(track, receiverHost, index > request.currentIndex ? "future" : false));
   return castController.updateQueueModes({ ...request, tracks });
 });
 ipcMain.handle("cast:command", (_event, command: "play" | "pause", origin?: string) => castController.command(command, origin));
 ipcMain.handle("cast:seek", (_event, seconds: number) => castController.seek(seconds));
 ipcMain.handle("cast:volume", (_event, level: number) => castController.setVolume(level));
-ipcMain.handle("cast:prewarm", async (_event, tracks: CastTrack[]): Promise<number> => {
+ipcMain.handle("cast:prewarm", async (event, tracks: CastTrack[]): Promise<number> => {
   const generation = ++castPrewarmGeneration;
   upcomingCastTrackIds = tracks.slice(0, 5).map((track) => track.id);
   protectUpcomingCastFiles();
-  let prepared = 0;
-  for (const [index, track] of tracks.slice(0, 5).entries()) {
-    if (generation !== castPrewarmGeneration || !castController.getState().connected) break;
-    if (index > 0) await new Promise((resolve) => setTimeout(resolve, 250));
-    if (generation !== castPrewarmGeneration) break;
-    if (!track.castUrl) continue;
-    const sourcePath = mediaServer.resolveFile(track.castUrl);
-    if (!sourcePath) continue;
-    try {
-      if (track.fileExtension === ".flac" || track.contentType?.includes("flac")) {
-        const startedAt = Date.now();
+  const deviceId = castController.getState().deviceId;
+  const isCurrent = () => {
+    const state = castController.getState();
+    return generation === castPrewarmGeneration && deviceId !== undefined && state.connected && state.deviceId === deviceId;
+  };
+  const work = castPrewarmWork.then(async () => {
+    let prepared = 0;
+    for (const [index, track] of tracks.slice(0, 5).entries()) {
+      if (!isCurrent()) break;
+      if (index > 0) await new Promise((resolve) => setTimeout(resolve, 250));
+      if (!isCurrent()) break;
+      if (!track.castUrl) continue;
+      const sourcePath = mediaServer.resolveFile(track.castUrl);
+      if (!sourcePath) continue;
+      try {
         const preferred = castController.getPreferredPrewarmDelivery(track);
+        const prepareWav = castController.shouldPrewarmWav(track);
+        if (!prepareWav && preferred !== "compatible"
+          && track.fileExtension !== ".flac" && !track.contentType?.includes("flac")) continue;
+        const startedAt = performance.now();
         const targetBits: 16 | 24 = track.bitsPerSample && track.bitsPerSample > 16 ? 24 : 16;
         const targetRate = Math.max(8_000, Math.min(48_000, Math.round(track.sampleRate ?? 48_000)));
-        if (preferred === "compatible") {
-          const filePath = await transcoder.toCompatibleFlac(sourcePath, targetBits, targetRate);
-          rememberPreparedCastTrack(track, sourcePath, filePath, "flac-compatible", targetBits, targetRate);
-          mediaServer.register(filePath, castController.getReceiverHost(), { immutable: true });
-        } else if (preferred === "wav") {
-          const filePath = await transcoder.toWav(sourcePath, 16, track.sampleRate, targetRate);
-          rememberPreparedCastTrack(track, sourcePath, filePath, "wav-lossless", 16, targetRate);
-          mediaServer.register(filePath, castController.getReceiverHost(), { immutable: true });
+        const mode = prepareWav ? "wav-lossless" : preferred === "compatible" ? "flac-compatible" : undefined;
+        if (mode) {
+          const filePath = mode === "wav-lossless"
+            ? await transcoder.toWav(sourcePath, 16, track.sampleRate, targetRate)
+            : await transcoder.toCompatibleFlac(sourcePath, targetBits, targetRate);
+          if (!isCurrent()) break;
+          rememberPreparedCastTrack(track, sourcePath, filePath, mode, mode === "wav-lossless" ? 16 : targetBits, targetRate);
+          castDiagnostics.record("main", "cast-prewarm-conversion-ready", {
+            trackId: track.id, deliveryMode: mode, elapsedMilliseconds: Math.round(performance.now() - startedAt)
+          });
+          if (preferred !== "original" && !event.sender.isDestroyed()) event.sender.send("cast:conversion-ready", deviceId);
         } else {
           const result = await transcoder.prepareFlac(sourcePath);
+          if (!isCurrent()) break;
           rememberPreparedCastTrack(track, sourcePath, result.filePath, result.repacked ? "flac-repacked" : "flac-cached", track.bitsPerSample, track.sampleRate);
-          mediaServer.register(result.filePath, castController.getReceiverHost(), { immutable: true });
         }
-        console.info(`[cast:prewarm] ${track.id} ${preferred} ready in ${Date.now() - startedAt} ms`);
         prepared += 1;
+      } catch (error) {
+        console.warn(`No se pudo precalentar ${track.title}`, error);
       }
-    } catch (error) {
-      console.warn(`No se pudo precalentar ${track.title}`, error);
     }
-  }
-  return prepared;
+    return prepared;
+  });
+  castPrewarmWork = work.then(() => undefined, () => undefined);
+  return work;
 });
 ipcMain.handle("local:prepare-track", async (_event, track: CastTrack): Promise<string> => {
   const sourcePath = mediaServer.resolveFile(track.localUrl);
@@ -690,6 +804,8 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   registerMediaShortcuts();
   preferences = new PreferencesStore(app.getPath("userData"));
   await preferences.load();
+  lyricsService.setSaveLyricsLocally(preferences.getSaveLyricsLocally());
+  installApplicationMenu();
   libraryManager = new LibraryManager(app.getPath("userData"), mediaServer);
   if (preferences.getLibraryFolders().length === 0) {
     const recoveredFolders = await libraryManager.getCachedFolders();
@@ -794,6 +910,23 @@ function installApplicationMenu(): void {
       submenu: [
         { label: nativeText("menuLibraries"), click: command("show-libraries") },
         { label: nativeText("menuPlayerColors"), click: command("show-player-colors") },
+        { type: "separator" },
+        {
+          label: nativeText("menuSaveLyricsLocally"),
+          type: "checkbox",
+          checked: preferences?.getSaveLyricsLocally() ?? true,
+          click: (item) => {
+            lyricsService.setSaveLyricsLocally(item.checked);
+            void preferences?.setSaveLyricsLocally(item.checked);
+          }
+        },
+        {
+          label: nativeText("menuOpenLyricsFolder"),
+          click: () => void lyricsService.ensureLyricsFolder()
+            .then((folder) => shell.openPath(folder))
+            .then((error) => { if (error) console.warn("No se pudo abrir la carpeta de letras", error); })
+        },
+        { type: "separator" },
         {
           label: nativeText("menuDisplay"),
           submenu: [
@@ -815,6 +948,8 @@ function installApplicationMenu(): void {
       label: nativeText("menuHelp"),
       submenu: [
         { label: nativeText("menuAboutFlacCast"), click: command("view-about") },
+        { label: nativeText("menuCheckUpdates"), enabled: !checkingForUpdates,
+          click: () => void checkForApplicationUpdates().catch((error) => console.warn("[updates]", error)) },
         { label: nativeText("menuRepository"), click: () => void shell.openExternal("https://github.com/vicemora97/flac-cast") }
       ]
     }
@@ -892,7 +1027,7 @@ function protectUpcomingCastFiles(): void {
   transcoder.setUpcomingFiles(upcomingCastTrackIds.flatMap((id) => preparedCastTracks.get(id)?.filePath ?? []));
 }
 
-function routeCastTrack(track: CastTrack, receiverHost: string | undefined, usePrepared: boolean): CastTrack {
+function routeCastTrack(track: CastTrack, receiverHost: string | undefined, usePrepared: false | "selected" | "future"): CastTrack {
   const originalCastUrl = mediaServer.routeForReceiver(track.castUrl, receiverHost);
   const routed: CastTrack = {
     ...track,
@@ -903,27 +1038,38 @@ function routeCastTrack(track: CastTrack, receiverHost: string | undefined, useP
     castDeliverySampleRate: track.sampleRate
   };
   if (!usePrepared || !track.castUrl) return routed;
+  const selected = usePrepared === "selected";
+  const needsConversion = !castController.canQueueOriginal(track);
+  if (usePrepared === "future" && needsConversion) routed.castRequiresPreparation = true;
 
   const sourcePath = mediaServer.resolveFile(track.castUrl);
-  if (sourcePath && (track.fileExtension === ".flac" || track.contentType?.includes("flac"))) {
+  if (!selected && sourcePath && (track.fileExtension === ".flac" || track.contentType?.includes("flac"))) {
     routed.castUrl = mediaServer.register(sourcePath, receiverHost, { sanitizeFlac: true }).castUrl;
   }
   // Only publish cache URLs for the bounded protected look-ahead window.
   // Later items retain a stable source route even when cache files are evicted.
-  if (!upcomingCastTrackIds.includes(track.id)) return routed;
+  if (!selected && !upcomingCastTrackIds.includes(track.id)) return routed;
   const prepared = preparedCastTracks.get(track.id);
   if (!sourcePath || prepared?.sourcePath !== sourcePath) return routed;
+  const converted = prepared.deliveryMode === "wav-lossless" || prepared.deliveryMode === "flac-compatible";
+  if ((selected || needsConversion) && !converted) return routed;
+  if (!needsConversion && converted) return routed;
+  if (converted && prepared.deliveryMode !== (castController.getPreferredPrewarmDelivery(track) === "wav"
+    ? "wav-lossless" : "flac-compatible")) return routed;
   if (!existsSync(prepared.filePath)) {
     preparedCastTracks.delete(track.id);
     return routed;
   }
   const endpoint = mediaServer.register(prepared.filePath, receiverHost, { immutable: true });
   if (!endpoint.castUrl) return routed;
+  if (selected) transcoder.setActiveFile(prepared.filePath);
   return {
     ...routed,
     castUrl: endpoint.castUrl,
+    castOriginalUrl: originalCastUrl,
+    castOriginalContentType: track.contentType,
+    castRequiresPreparation: false,
     contentType: prepared.deliveryMode === "wav-lossless" ? "audio/wav" : "audio/flac",
-    fileExtension: prepared.deliveryMode === "wav-lossless" ? ".wav" : ".flac",
     castDeliveryMode: prepared.deliveryMode,
     castDeliveryBits: prepared.bits,
     castDeliverySampleRate: prepared.sampleRate
@@ -1041,8 +1187,9 @@ type NativeTextKey = "selectMusicFolder" | "deleteMusicFile" | "moveTrackToTrash
   | "uninstallFlacCast" | "confirmUninstall" | "uninstallDetail" | "uninstall"
   | "menuFile" | "menuAddLibrary" | "menuRefreshLibrary" | "menuPlayback" | "menuPlayPause" | "menuShuffle" | "menuRepeat"
   | "menuView" | "menuTracks" | "menuAlbums" | "menuArtists" | "menuPlaylists" | "menuAbout" | "menuFullscreen"
-  | "menuOptions" | "menuLibraries" | "menuPlayerColors" | "menuDisplay" | "menuDisplayAuto" | "menuDisplaySdr" | "menuDisplayHdr"
-  | "menuLanguage" | "menuHelp" | "menuAboutFlacCast" | "menuRepository";
+  | "menuOptions" | "menuLibraries" | "menuPlayerColors" | "menuSaveLyricsLocally" | "menuOpenLyricsFolder"
+  | "menuDisplay" | "menuDisplayAuto" | "menuDisplaySdr" | "menuDisplayHdr"
+  | "menuLanguage" | "menuHelp" | "menuAboutFlacCast" | "menuRepository" | "menuCheckUpdates";
 
 function nativeText(key: NativeTextKey, variables: Record<string, string> = {}): string {
   const english: Record<NativeTextKey, string> = {
@@ -1059,8 +1206,10 @@ function nativeText(key: NativeTextKey, variables: Record<string, string> = {}):
     menuPlayPause: "Play / Pause", menuShuffle: "Toggle shuffle", menuRepeat: "Change repeat mode", menuView: "View",
     menuTracks: "Tracks", menuAlbums: "Albums", menuArtists: "Artists", menuPlaylists: "Playlists", menuAbout: "About",
     menuFullscreen: "Full screen", menuOptions: "Options", menuLibraries: "Music libraries", menuPlayerColors: "Player colors…",
+    menuSaveLyricsLocally: "Save downloaded lyrics locally", menuOpenLyricsFolder: "Open lyrics folder",
     menuDisplay: "Display mode", menuDisplayAuto: "Automatic", menuDisplaySdr: "SDR", menuDisplayHdr: "HDR",
-    menuLanguage: "Language", menuHelp: "Help", menuAboutFlacCast: "About Flac Cast", menuRepository: "GitHub repository"
+    menuLanguage: "Language", menuHelp: "Help", menuAboutFlacCast: "About Flac Cast", menuRepository: "GitHub repository",
+    menuCheckUpdates: "Check for updates…"
   };
   const spanish: Record<NativeTextKey, string> = {
     selectMusicFolder: "Selecciona tu carpeta de música", deleteMusicFile: "Eliminar archivo de música", moveTrackToTrash: "¿Mover “{title}” a la Papelera?",
@@ -1076,8 +1225,10 @@ function nativeText(key: NativeTextKey, variables: Record<string, string> = {}):
     menuPlayPause: "Reproducir / Pausar", menuShuffle: "Alternar aleatorio", menuRepeat: "Cambiar modo de repetición", menuView: "Ver",
     menuTracks: "Canciones", menuAlbums: "Álbumes", menuArtists: "Artistas", menuPlaylists: "Playlists", menuAbout: "Acerca de",
     menuFullscreen: "Pantalla completa", menuOptions: "Opciones", menuLibraries: "Bibliotecas de música", menuPlayerColors: "Colores del reproductor…",
+    menuSaveLyricsLocally: "Guardar letras descargadas localmente", menuOpenLyricsFolder: "Abrir carpeta de letras",
     menuDisplay: "Modo de pantalla", menuDisplayAuto: "Automático", menuDisplaySdr: "SDR", menuDisplayHdr: "HDR",
-    menuLanguage: "Idioma", menuHelp: "Ayuda", menuAboutFlacCast: "Acerca de Flac Cast", menuRepository: "Repositorio de GitHub"
+    menuLanguage: "Idioma", menuHelp: "Ayuda", menuAboutFlacCast: "Acerca de Flac Cast", menuRepository: "Repositorio de GitHub",
+    menuCheckUpdates: "Buscar actualizaciones…"
   };
   return Object.entries(variables).reduce(
     (text, [name, value]) => text.replaceAll(`{${name}}`, value),

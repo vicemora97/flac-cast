@@ -1,8 +1,8 @@
 # Privacy policy
 
-Last updated: August 17, 2026
+Last updated: December 7, 2026
 
-Flac Cast is a local-first desktop application. It has no account system, advertising, telemetry, analytics, crash-reporting service, or automatic update service. The project does not operate a server that receives a user's music library or listening history.
+Flac Cast is a local-first desktop application. It has no account system, advertising, telemetry, analytics, or crash-reporting service. The project does not operate a server that receives a user's music library or listening history.
 
 ## Data stored on the computer
 
@@ -40,6 +40,10 @@ Flac Cast does not upload audio to a project-operated cloud service. Google Cast
 ### External project pages
 
 The **About** view opens GitHub pages only after the user presses the corresponding button. The operating system's default browser handles those pages, which are subject to [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
+
+### Updates
+
+**Help → Check for updates** requests public release metadata directly from GitHub over HTTPS, without an account or credentials. If an eligible Windows user chooses to prepare an update, the Windows updater downloads the release manifest and package from GitHub; its requests may include the installed version and architecture. GitHub can receive normal connection information such as the user's IP address. Update requests do not include music, library paths, playlists, or playback history. The app does not check for updates automatically.
 
 ## File deletion
 

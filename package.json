@@ -1,7 +1,7 @@
 {
   "name": "flac-cast",
   "productName": "Flac Cast",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "license": "GPL-3.0-or-later",
   "description": "Local hi-res audio player with Google Cast support",
@@ -25,7 +25,9 @@
     "test:cast-stability": "node --test scripts/test-cast-stability.mjs",
     "test:collection-view": "node --test scripts/test-collection-view.mjs",
     "test:local-playback-state": "node --test scripts/test-local-playback-state.mjs",
+    "test:library-refresh": "node --test scripts/test-library-refresh.mjs",
     "test:lyrics": "node --test scripts/test-lyrics.mjs",
+    "test:release-updater": "node --test scripts/test-release-updater.mjs",
     "test:track-index": "node --test scripts/test-track-index.mjs",
     "licenses:check": "node scripts/check-licenses.mjs",
     "generate:icon": "node scripts/generate-icon.mjs",

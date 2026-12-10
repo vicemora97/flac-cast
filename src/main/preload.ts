@@ -45,6 +45,11 @@ const api: HiresApi = {
   castSeek: (seconds) => ipcRenderer.invoke("cast:seek", seconds),
   castVolume: (level) => ipcRenderer.invoke("cast:volume", level),
   prewarmCastTracks: (tracks) => ipcRenderer.invoke("cast:prewarm", tracks),
+  onCastConversionReady: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, deviceId: string) => listener(deviceId);
+    ipcRenderer.on("cast:conversion-ready", handler);
+    return () => ipcRenderer.removeListener("cast:conversion-ready", handler);
+  },
   prepareLocalTrack: (track) => ipcRenderer.invoke("local:prepare-track", track),
   disconnectCast: () => ipcRenderer.invoke("cast:disconnect"),
   getMediaAccess: () => ipcRenderer.invoke("media:last-access"),

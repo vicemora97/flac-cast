@@ -53,11 +53,15 @@ export type CastState = {
     order?: number;
   }>;
   queueActive?: boolean;
+  queuePreparationBlocked?: boolean;
 };
 
 export type CastDeliveryMode = "original" | "flac-original" | "flac-cached" | "flac-repacked" | "flac-compatible" | "wav-lossless";
 
 export type CastTrack = Pick<Track, "id" | "title" | "artist" | "album" | "albumArtist" | "trackNumber" | "discNumber" | "durationSeconds" | "sampleRate" | "bitsPerSample" | "bitrate" | "fileExtension" | "contentType" | "localUrl" | "castUrl" | "castArtworkUrl"> & {
+  castOriginalUrl?: string;
+  castOriginalContentType?: string;
+  castRequiresPreparation?: boolean;
   castDeliveryMode?: CastDeliveryMode;
   castDeliveryBits?: number;
   castDeliverySampleRate?: number;
@@ -186,6 +190,7 @@ export type HiresApi = {
   castSeek(seconds: number): Promise<CastState>;
   castVolume(level: number): Promise<CastState>;
   prewarmCastTracks(tracks: CastTrack[]): Promise<number>;
+  onCastConversionReady(listener: (deviceId: string) => void): () => void;
   prepareLocalTrack(track: CastTrack): Promise<string>;
   disconnectCast(): Promise<CastState>;
   getMediaAccess(): Promise<MediaAccess | undefined>;

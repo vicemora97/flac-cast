@@ -16,6 +16,7 @@ type PreferencesData = {
   version: 3;
   libraryFolders: string[];
   playlists: Playlist[];
+  saveLyricsLocally: boolean;
   window?: SavedWindowState;
 };
 
@@ -28,7 +29,7 @@ type LegacyPreferencesData = {
 export class PreferencesStore {
   private readonly filePath: string;
   private readonly temporaryPath: string;
-  private data: PreferencesData = { version: 3, libraryFolders: [], playlists: [] };
+  private data: PreferencesData = { version: 3, libraryFolders: [], playlists: [], saveLyricsLocally: true };
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(userDataFolder: string) {
@@ -43,7 +44,7 @@ export class PreferencesStore {
       try {
         this.data = parsePreferences(JSON.parse(readFileSync(this.temporaryPath, "utf8")) as unknown);
       } catch {
-        this.data = { version: 3, libraryFolders: [], playlists: [] };
+        this.data = { version: 3, libraryFolders: [], playlists: [], saveLyricsLocally: true };
       }
     }
   }
@@ -58,6 +59,15 @@ export class PreferencesStore {
 
   getPlaylists(): Playlist[] {
     return this.data.playlists.map((playlist) => ({ ...playlist, trackIds: [...playlist.trackIds] }));
+  }
+
+  getSaveLyricsLocally(): boolean {
+    return this.data.saveLyricsLocally;
+  }
+
+  setSaveLyricsLocally(enabled: boolean): Promise<void> {
+    this.data.saveLyricsLocally = enabled;
+    return this.save();
   }
 
   async createPlaylist(name: string): Promise<void> {
@@ -170,6 +180,7 @@ function parsePreferences(value: unknown): PreferencesData {
     libraryFolders?: unknown;
     libraryFolder?: unknown;
     playlists?: unknown;
+    saveLyricsLocally?: unknown;
     window?: SavedWindowState;
   };
   if ((parsed.version === 2 || parsed.version === 3) && Array.isArray(parsed.libraryFolders)) {
@@ -177,6 +188,7 @@ function parsePreferences(value: unknown): PreferencesData {
       version: 3,
       libraryFolders: uniqueFolders(parsed.libraryFolders.filter((folder): folder is string => typeof folder === "string")),
       playlists: parsePlaylists(parsed.playlists),
+      saveLyricsLocally: parsed.saveLyricsLocally !== false,
       window: parsed.window
     };
   }
@@ -184,6 +196,7 @@ function parsePreferences(value: unknown): PreferencesData {
     version: 3,
     libraryFolders: typeof parsed.libraryFolder === "string" ? [parsed.libraryFolder] : [],
     playlists: [],
+    saveLyricsLocally: true,
     window: parsed.window
   };
 }

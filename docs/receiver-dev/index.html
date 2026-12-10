@@ -22,6 +22,7 @@
 <body>
   <cast-media-player></cast-media-player>
   <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+  <script src="../receiver-stall-recovery.js"></script>
   <script>
     "use strict";
 
@@ -37,6 +38,7 @@
     let shuffleActive = false;
     let repeatActive = "REPEAT_OFF";
     let queueStatus;
+    let lastStallRecovery;
 
     class FlacCastQueue extends cast.framework.QueueBase {
       initialize(loadRequestData) {
@@ -133,7 +135,8 @@
       status.queueData.repeatMode = repeatActive;
       status.queueData.shuffle = shuffleActive;
       status.customData = Object.assign({}, status.customData, {
-        flacCastQueueModes: { repeatMode: repeatActive, shuffle: shuffleActive }
+        flacCastQueueModes: { repeatMode: repeatActive, shuffle: shuffleActive },
+        ...(lastStallRecovery ? { flacCastStallRecovery: lastStallRecovery } : {})
       });
       return status;
     }
@@ -146,6 +149,20 @@
       supportedCommands,
       queue: new FlacCastQueue()
     });
+    FlacCastStallRecovery.installStallRecovery(
+      playerManager,
+      cast.framework.events.EventType,
+      {
+        onReset: () => { lastStallRecovery = undefined; },
+        onRecovery: (details) => {
+          lastStallRecovery = Object.assign({ attempt: 1 }, details);
+          playerManager.broadcastStatus(true, undefined, {
+            flacCastQueueModes: { repeatMode: repeatActive, shuffle: shuffleActive },
+            flacCastStallRecovery: lastStallRecovery
+          }, false);
+        }
+      }
+    );
     playerManager.getQueueManager()?.setQueueStatusLimit(false);
   </script>
 </body>

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -141,6 +141,65 @@ test("temporary network failures are retried instead of being cached as missing"
     const lookup = await service.getSyncedLyrics(track);
     assert.equal(lookup.status, "found");
     assert.equal(attempts, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test("found synchronized lyrics are saved as readable LRC files by default", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "flac-cast-lyrics-local-"));
+  const originalFetch = globalThis.fetch;
+  const syncedLyrics = "[00:01.00]First line\n[00:04.50]Second line";
+  globalThis.fetch = async () => Response.json({
+    trackName: track.title,
+    artistName: "Tetsuya Kobayashi",
+    albumName: track.album,
+    duration: 394,
+    syncedLyrics
+  });
+  try {
+    const service = new LyricsService(folder, "test");
+    const lookup = await service.getSyncedLyrics(track);
+    assert.equal(lookup.status, "found");
+    const files = await readdir(join(folder, "lyrics"));
+    assert.equal(files.length, 1);
+    assert.match(files[0], /^Tetsuya Kobayashi; Persona Music Live Band - Memories of You \[[a-f0-9]{8}\]\.lrc$/);
+    assert.equal(await readFile(join(folder, "lyrics", files[0]), "utf8"), `${syncedLyrics}\n`);
+
+    let fallbackRequests = 0;
+    globalThis.fetch = async () => {
+      fallbackRequests += 1;
+      throw new TypeError("LRCLIB unavailable");
+    };
+    const restartedService = new LyricsService(folder, "test");
+    const localLookup = await restartedService.getSyncedLyrics(track);
+    assert.equal(localLookup.status, "found");
+    assert.equal(fallbackRequests, 0, "the saved LRC should be used before the network");
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test("local LRC persistence can be disabled without disabling the lyrics cache", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "flac-cast-lyrics-local-off-"));
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({
+    trackName: track.title,
+    artistName: "Tetsuya Kobayashi",
+    albumName: track.album,
+    duration: 394,
+    syncedLyrics: "[00:01.00]First line"
+  });
+  try {
+    const service = new LyricsService(folder, "test");
+    service.setSaveLyricsLocally(false);
+    const lookup = await service.getSyncedLyrics(track);
+    assert.equal(lookup.status, "found");
+    assert.equal(await readdir(join(folder, "lyrics")).catch((error) => error.code), "ENOENT");
+    const cache = JSON.parse(await readFile(join(folder, "lyrics-cache.json"), "utf8"));
+    assert.equal(cache.entries[createTrackKey(track, 394)].status, "found");
   } finally {
     globalThis.fetch = originalFetch;
     await rm(folder, { recursive: true, force: true });

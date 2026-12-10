@@ -20,7 +20,7 @@ All members with repository or signing access must use multi-factor authenticati
 
 ## Privacy policy
 
-The project privacy policy is published in [PRIVACY.md](../PRIVACY.md). In summary, Flac Cast has no telemetry and does not upload a music library. Network activity occurs for user-requested Cast operations, user-requested LRCLIB lyric lookups, and user-requested external project links.
+The project privacy policy is published in [PRIVACY.md](../PRIVACY.md). Flac Cast has no telemetry and does not upload a music library. Network activity includes user-requested Cast operations, LRCLIB lyric lookups, external links, and update checks and downloads from GitHub.
 
 ## What may be signed
 
